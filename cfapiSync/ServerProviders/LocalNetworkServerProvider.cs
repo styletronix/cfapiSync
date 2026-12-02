@@ -13,8 +13,7 @@ public partial class LocalNetworkServerProvider : IServerFileProvider
         {
             ServerPath = ServerPath,
             UseRecycleBin = true,
-            UseRecycleBinForChangedFiles = true,
-            UseTempFilesForUpload = false
+            UseRecycleBinForChangedFiles = true
         };
 
         preferredServerProviderSettings = new()
@@ -49,7 +48,6 @@ public partial class LocalNetworkServerProvider : IServerFileProvider
         public string ServerPath;
         public bool UseRecycleBin;
         public bool UseRecycleBinForChangedFiles;
-        public bool UseTempFilesForUpload;
     }
 
     public void ConnectionTimerCallback(object state)
@@ -123,16 +121,12 @@ public partial class LocalNetworkServerProvider : IServerFileProvider
     }
     public Task<MoveFileResult> MoveFileAsync(string RelativeFileName, string RelativeDestination, bool isDirectory)
     {
-        string fullPath = Path.Combine(Parameter.ServerPath, RelativeFileName);
-        string fullPathDestination = Path.Combine(Parameter.ServerPath, RelativeDestination);
-
-        if (!Directory.Exists(Path.GetDirectoryName(fullPathDestination)))
-            Directory.CreateDirectory(Path.GetDirectoryName(fullPathDestination));
-
         MoveFileResult moveFileResult = new();
-
         try
         {
+            string fullPath = SyncProviderUtils.ResolveSyncPath(Parameter.ServerPath, RelativeFileName);
+            string fullPathDestination = SyncProviderUtils.ResolveSyncPath(Parameter.ServerPath, RelativeDestination);
+            Directory.CreateDirectory(Path.GetDirectoryName(fullPathDestination));
             if (isDirectory)
             {
                 Directory.Move(fullPath, fullPathDestination);
@@ -153,24 +147,13 @@ public partial class LocalNetworkServerProvider : IServerFileProvider
     {
         GetFileInfoResult getFileInfoResult = new();
 
-        string fullPath = Path.Combine(Parameter.ServerPath, RelativeFileName);
 
         try
         {
-            if (isDirectory)
-            {
-                if (!Directory.Exists(fullPath))
-                {
-                    return Task.FromResult(new GetFileInfoResult(NtStatus.STATUS_NOT_A_CLOUD_FILE));
-                }
-            }
-            else
-            {
-                if (!File.Exists(fullPath))
-                {
-                    return Task.FromResult(new GetFileInfoResult(NtStatus.STATUS_NOT_A_CLOUD_FILE));
-                }
-            }
+            string fullPath = SyncProviderUtils.ResolveSyncPath(Parameter.ServerPath, RelativeFileName, allowRoot: true);
+            bool actualDirectory = (File.GetAttributes(fullPath) & FileAttributes.Directory) != 0;
+            if (actualDirectory != isDirectory)
+                return Task.FromResult(new GetFileInfoResult(NtStatus.STATUS_NOT_A_CLOUD_FILE));
 
             getFileInfoResult.Placeholder = new Placeholder(fullPath);
         }
@@ -185,10 +168,10 @@ public partial class LocalNetworkServerProvider : IServerFileProvider
     {
         CreateFileResult createFileResult = new();
 
-        string fullPath = Path.Combine(Parameter.ServerPath, RelativeFileName);
 
         try
         {
+            string fullPath = SyncProviderUtils.ResolveSyncPath(Parameter.ServerPath, RelativeFileName);
             if (isDirectory)
             {
                 if (!Directory.Exists(fullPath))
@@ -224,12 +207,8 @@ public partial class LocalNetworkServerProvider : IServerFileProvider
 
     internal void MoveToRecycleBin(string relativePath, bool isDirectory)
     {
-        string recyclePath = Parameter.ServerPath + @"\$Recycle.bin\" + relativePath;
-        string fullPath = Parameter.ServerPath + @"\" + relativePath;
-
-        recyclePath = Path.GetDirectoryName(recyclePath) + @"\(" + DateTime.Now.ToString("s").Replace(":", "_") + ") " + Path.GetFileName(recyclePath);
-
-        if (!Directory.Exists(Path.GetDirectoryName(recyclePath))) { Directory.CreateDirectory(Path.GetDirectoryName(recyclePath)); }
+        string fullPath = SyncProviderUtils.ResolveSyncPath(Parameter.ServerPath, relativePath);
+        string recyclePath = SyncProviderUtils.CreateVersionedBackupPath(Parameter.ServerPath, relativePath);
 
         if (isDirectory)
         {
@@ -246,6 +225,9 @@ public partial class LocalNetworkServerProvider : IServerFileProvider
             }
         }
     }
+
+    private const string UploadTempPrefix = "$_";
+
     internal void DeleteOrMoveToRecycleBin(string relativePath, bool isDirectory)
     {
         if (Parameter.UseRecycleBin)
@@ -254,7 +236,7 @@ public partial class LocalNetworkServerProvider : IServerFileProvider
         }
         else
         {
-            string fullPath = Path.Combine(Parameter.ServerPath, relativePath);
+            string fullPath = SyncProviderUtils.ResolveSyncPath(Parameter.ServerPath, relativePath);
             if (isDirectory)
             {
                 Directory.Delete(fullPath, false);
@@ -319,17 +301,8 @@ public partial class LocalNetworkServerProvider : IServerFileProvider
     }
     internal string GetRelativePath(string fullPath)
     {
-        if (!fullPath.StartsWith(Parameter.ServerPath, StringComparison.CurrentCultureIgnoreCase))
-        {
-            throw new Exception("File not part of Sync Root");
-        }
-
-        if (fullPath.Length == Parameter.ServerPath.Length)
-        {
-            return "";
-        }
-
-        return fullPath.Remove(0, Parameter.ServerPath.Length + 1);
+        return SyncProviderUtils.GetRelativePathWithinRoot(
+            Path.GetFullPath(Parameter.ServerPath), Path.GetFullPath(fullPath));
     }
 
     protected virtual void RaiseServerProviderStateChanged(ServerProviderStateChangedEventArgs e)
@@ -369,20 +342,11 @@ public partial class LocalNetworkServerProvider : IServerFileProvider
             openAsyncParams = e;
             ReadFileOpenResult openResult = new();
 
-            string fullPath = Path.Combine(provider.Parameter.ServerPath, e.RelativeFileName);
-
-            // Simulate "Offline" if Serverfolder not found.
-            if (!Directory.Exists(provider.Parameter.ServerPath))
-            {
-                openResult.SetException(CloudExceptions.Offline);
-                goto skip;
-            }
 
             try
             {
-                if (!File.Exists(fullPath)) { throw new FileNotFoundException(e.RelativeFileName); }
-
-                fileStream = File.OpenRead(fullPath);
+                string fullPath = SyncProviderUtils.ResolveSyncPath(provider.Parameter.ServerPath, e.RelativeFileName);
+                fileStream = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
                 openResult.Placeholder = new(fullPath);
             }
             catch (Exception ex)
@@ -390,7 +354,6 @@ public partial class LocalNetworkServerProvider : IServerFileProvider
                 openResult.SetException(ex);
             }
 
-        skip:
             return Task.FromResult(openResult);
         }
 
@@ -508,6 +471,7 @@ public partial class LocalNetworkServerProvider : IServerFileProvider
         private FileStream fileStream;
         private string fullPath;
         private string tempFile;
+        private string originalETag;
 
         public WriteFileAsyncInternal(LocalNetworkServerProvider provider)
         {
@@ -517,63 +481,54 @@ public partial class LocalNetworkServerProvider : IServerFileProvider
         public UploadMode SupportedUploadModes =>
                 // Resume currently not implemented (Verification of file integrity not implemented)
                 UploadMode.FullFile | UploadMode.PartialUpdate;
-        public Task<WriteFileOpenResult> OpenAsync(OpenAsyncParams e)
+        public async Task<WriteFileOpenResult> OpenAsync(OpenAsyncParams e)
         {
             if (!provider.CheckProviderStatus())
             {
-                return Task.FromResult(new WriteFileOpenResult(NtStatus.STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE));
+                return new WriteFileOpenResult(NtStatus.STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE);
             }
 
             param = e;
 
             WriteFileOpenResult openResult = new();
 
-            // PartialUpdate is done In-Place without temp file.
-            if (e.mode == UploadMode.PartialUpdate) { provider.Parameter.UseTempFilesForUpload = false; }
-
             try
             {
-                fullPath = Path.Combine(provider.Parameter.ServerPath, param.RelativeFileName);
+                fullPath = SyncProviderUtils.ResolveSyncPath(provider.Parameter.ServerPath, param.RelativeFileName);
 
                 if (!Directory.Exists(Path.GetDirectoryName(fullPath)))
                 {
                     Directory.CreateDirectory(Path.GetDirectoryName(fullPath));
                 }
 
-                tempFile = Path.GetDirectoryName(fullPath) + @"\$_" + Path.GetFileName(fullPath);
+                if (param.mode != UploadMode.FullFile && param.mode != UploadMode.PartialUpdate)
+                    throw new NotSupportedException($"Unsupported upload mode: {param.mode}");
 
-                FileMode fileMode = param.mode switch
+                string stagingPath = Path.Combine(Path.GetDirectoryName(fullPath), $"{UploadTempPrefix}{Guid.NewGuid():N}");
+                fileStream = new FileStream(stagingPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, useAsync: true);
+                tempFile = stagingPath;
+
+                if (param.mode == UploadMode.PartialUpdate)
                 {
-                    UploadMode.FullFile => FileMode.Create,
-                    UploadMode.Resume => FileMode.Open,
-                    UploadMode.PartialUpdate => FileMode.Open,
-                    _ => FileMode.OpenOrCreate,
-                };
-
-                // Resume currently not implemented (Verification of file integrity not implemented)
-
-                if (provider.Parameter.UseTempFilesForUpload)
-                {
-                    fileStream = new FileStream(tempFile, fileMode, FileAccess.Write, FileShare.None);
+                    using var original = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
+                    openResult.Placeholder = new(fullPath);
+                    originalETag = openResult.Placeholder.ETag;
+                    await original.CopyToAsync(fileStream, 81920, param.CancellationToken).ConfigureAwait(false);
                 }
-                else
-                {
-                    fileStream = new FileStream(fullPath, fileMode, FileAccess.Write, FileShare.None);
-                }
-
-
-                fileStream.SetLength(e.FileInfo.FileSize);
-                if (File.Exists(fullPath))
+                else if (File.Exists(fullPath))
                 {
                     openResult.Placeholder = new(fullPath);
                 }
+
+                param.CancellationToken.ThrowIfCancellationRequested();
+                fileStream.SetLength(e.FileInfo.FileSize);
             }
             catch (Exception ex)
             {
                 openResult.SetException(ex);
             }
 
-            return Task.FromResult(openResult);
+            return openResult;
         }
 
         public async Task<WriteFileWriteResult> WriteAsync(byte[] buffer, int offsetBuffer, long offset, int count)
@@ -599,16 +554,18 @@ public partial class LocalNetworkServerProvider : IServerFileProvider
 
             try
             {
-                await fileStream.FlushAsync();
-                fileStream.Close();
-                isClosed = true;
-                fileStream.Dispose();
-
-                string pFile = fullPath;
-                if (provider.Parameter.UseTempFilesForUpload)
+                if (!isCompleted)
                 {
-                    pFile = tempFile;
+                    fileStream.Dispose();
+                    fileStream = null;
+                    DeleteTemporaryUpload();
+                    return closeResult;
                 }
+
+                await fileStream.FlushAsync(param.CancellationToken);
+                fileStream.Dispose();
+                fileStream = null;
+                string pFile = tempFile ?? fullPath;
 
                 try
                 {
@@ -625,27 +582,31 @@ public partial class LocalNetworkServerProvider : IServerFileProvider
                     System.Diagnostics.Debug.WriteLine(ex);
                 }
 
-                if (isCompleted)
+                param.CancellationToken.ThrowIfCancellationRequested();
+                if (param.mode == UploadMode.PartialUpdate &&
+                    (!File.Exists(fullPath) || new Placeholder(fullPath).ETag != originalETag))
                 {
-                    if (provider.Parameter.UseTempFilesForUpload)
-                    {
-                        if (File.Exists(fullPath))
-                        {
-                            if (provider.Parameter.UseRecycleBinForChangedFiles)
-                            {
-                                provider.MoveToRecycleBin(param.RelativeFileName, false);
-                            }
-                            else
-                            {
-                                File.Delete(fullPath);
-                            }
-                        }
+                    closeResult.Status = NtStatus.STATUS_CLOUD_FILE_NOT_IN_SYNC;
+                    return closeResult;
+                }
 
+                if (tempFile != null)
+                {
+                    if (File.Exists(fullPath))
+                    {
+                        string backupPath = provider.Parameter.UseRecycleBinForChangedFiles
+                            ? SyncProviderUtils.CreateVersionedBackupPath(provider.Parameter.ServerPath, param.RelativeFileName)
+                            : null;
+                        File.Replace(tempFile, fullPath, backupPath);
+                    }
+                    else
+                    {
                         File.Move(tempFile, fullPath);
                     }
-
-                    closeResult.Placeholder = new(fullPath);
+                    tempFile = null;
                 }
+
+                closeResult.Placeholder = new(fullPath);
             }
             catch (Exception ex)
             {
@@ -656,7 +617,15 @@ public partial class LocalNetworkServerProvider : IServerFileProvider
         }
 
         #region "Dispose"
-        private bool isClosed;
+        private void DeleteTemporaryUpload()
+        {
+            if (tempFile == null)
+                return;
+
+            File.Delete(tempFile);
+            tempFile = null;
+        }
+
         private bool disposedValue;
         protected virtual void Dispose(bool disposing)
         {
@@ -666,17 +635,12 @@ public partial class LocalNetworkServerProvider : IServerFileProvider
                 {
                     try
                     {
-                        if (!isClosed)
-                        {
-                            isClosed = true;
-
-                            fileStream?.Flush();
-                            fileStream?.Close();
-                        }
+                        fileStream?.Dispose();
+                        fileStream = null;
                     }
                     finally
                     {
-                        fileStream?.Dispose();
+                        DeleteTemporaryUpload();
                     }
                 }
                 disposedValue = true;
@@ -697,31 +661,10 @@ public partial class LocalNetworkServerProvider : IServerFileProvider
             GC.SuppressFinalize(this);
         }
 
-        protected virtual async ValueTask DisposeAsyncCore()
+        public ValueTask DisposeAsync()
         {
-            try
-            {
-                if (!isClosed)
-                {
-                    isClosed = true;
-                    if (fileStream != null)
-                    {
-                        await fileStream.FlushAsync();
-                        fileStream.Close();
-                    }
-                }
-            }
-            finally
-            {
-                fileStream?.Dispose();
-            }
-        }
-        public async ValueTask DisposeAsync()
-        {
-            await DisposeAsyncCore();
-
-            Dispose(false);
-            GC.SuppressFinalize(this);
+            Dispose();
+            return default;
         }
         #endregion
     }
@@ -744,17 +687,24 @@ public partial class LocalNetworkServerProvider : IServerFileProvider
                 return Task.FromResult(new GenericResult(NtStatus.STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE));
             }
 
-            string fullPath = Path.Combine(provider.Parameter.ServerPath, relativeFileName);
+            string fullPath;
+            try
+            {
+                fullPath = SyncProviderUtils.ResolveSyncPath(provider.Parameter.ServerPath, relativeFileName, allowRoot: true);
+                if ((File.GetAttributes(fullPath) & FileAttributes.Directory) == 0)
+                    return Task.FromResult(new GenericResult(NtStatus.STATUS_NOT_A_CLOUD_FILE));
+            }
+            catch (Exception ex)
+            {
+                var result = new GenericResult();
+                result.SetException(ex);
+                return Task.FromResult(result);
+            }
 
             cancellationToken.Register(() => { ctx.Cancel(); });
             CancellationToken tctx = ctx.Token;
 
             DirectoryInfo directory = new(fullPath);
-
-            if (!directory.Exists)
-            {
-                return Task.FromResult(new GenericResult(NtStatus.STATUS_NOT_A_CLOUD_FILE));
-            }
 
             Task.Run(() =>
             {
@@ -764,7 +714,8 @@ public partial class LocalNetworkServerProvider : IServerFileProvider
                     {
                         tctx.ThrowIfCancellationRequested();
 
-                        if (!fileSystemInfo.Name.StartsWith(@"$"))
+                        if (!fileSystemInfo.Name.StartsWith(UploadTempPrefix, StringComparison.Ordinal) &&
+                            !string.Equals(fileSystemInfo.Name, SyncProviderUtils.RecycleDirectoryName, StringComparison.OrdinalIgnoreCase))
                         {
                             infoList.Add(new Placeholder(fileSystemInfo));
                         }
@@ -805,8 +756,7 @@ public partial class LocalNetworkServerProvider : IServerFileProvider
                     }
                     else
                     {
-                        // STATUS_UNSUCCESSFUL = No more Data available.
-                        getNextResult.Status = Styletronix.CloudFilterApi.NtStatus.STATUS_UNSUCCESSFUL;
+                        getNextResult.Status = NtStatus.STATUS_NO_MORE_FILES;
                     }
                 }
                 catch (Exception ex)

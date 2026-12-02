@@ -21,7 +21,10 @@ public partial class SyncProvider : IDisposable
     private bool _isConnected;
 
     private CancellationTokenSource ChangedDataCancellationTokenSource;
-    private readonly CancellationTokenSource GlobalShutDownTokenSource = new();
+    private CancellationTokenSource GlobalShutDownTokenSource = new();
+    private readonly SemaphoreSlim lifecycleGate = new(1, 1);
+    private readonly SemaphoreSlim syncGate = new(1, 1);
+    private readonly SemaphoreSlim retryGate = new(1, 1);
     private readonly SyncContext SyncContext;
 
     private readonly int chunkSize = 1024 * 1024 * 2; // 2MB chunkSize for File Download / Upload
@@ -54,61 +57,57 @@ public partial class SyncProvider : IDisposable
 
         optionalChunkSize = optionalChunkSizeFaktor * chunkSize;
 
-        RemoteChangesQueue = new(ProcessRemoteFileChanged);
-        FetchDataRunningQueue = new();
-        FetchDataWorkerThread = FetchDataWorker();
-
-        DeleteQueue = new(NOTIFY_DELETE_Action);
-
         SyncContext.ServerProvider.ServerProviderStateChanged += ServerProvider_ServerProviderStateChanged;
         SyncContext.ServerProvider.FileChanged += ServerProvider_FileChanged;
 
         FailedQueueTimer = new(FailedQueueTimerCallback, null, Timeout.Infinite, Timeout.Infinite);
         LocalSyncTimer = new(LocalSyncTimerCallback, null, Timeout.Infinite, Timeout.Infinite);
 
-        SyncActionBlock = new(SyncAction, new ExecutionDataflowBlockOptions
-        {
-            MaxDegreeOfParallelism = 8,
-            CancellationToken = this.GlobalShutDownToken
-        });
+        InitializeSessionQueues();
+    }
 
-        ChangedDataQueue = new(ChangedDataAction, new ExecutionDataflowBlockOptions
-        {
-            MaxDegreeOfParallelism = 8,
-            CancellationToken = this.GlobalShutDownToken
-        });
-    }
-    private Task ChangedDataAction(ProcessChangedDataArgs data)
+    private void InitializeSessionQueues()
     {
-        return ProcessChangedDataAsync2(
-            data.FullPath,
-            data.LocalPlaceHolder,
-            data.RemotePlaceholder,
-            data.SyncMode,
-            GlobalShutDownToken);
+        CancellationToken token = GlobalShutDownToken;
+        RemoteChangesQueue = new(ProcessRemoteFileChanged, new ExecutionDataflowBlockOptions { CancellationToken = token });
+        DeleteQueue = new(DeleteConfirmedFileAsync, new ExecutionDataflowBlockOptions { CancellationToken = token });
+        RenameQueue = new(_ => ApplyConfirmedRenamesAsync(), new ExecutionDataflowBlockOptions { CancellationToken = token });
+        fileRangeManager = new();
+        FetchDataWorkerThread = FetchDataWorker();
     }
+
     private async void FailedQueueTimerCallback(object state)
     {
-        if (SyncContext.ServerProvider.Status != ServerProviderStatus.Connected)
+        CancellationToken token = GlobalShutDownToken;
+        if (token.IsCancellationRequested || SyncContext.ServerProvider.Status != ServerProviderStatus.Connected ||
+            !retryGate.Wait(0))
             return;
 
-        FailedQueueTimer.Change(Timeout.Infinite, Timeout.Infinite);
         try
         {
-            var items = FailedDataQueue.AsQueryable();
+            if (!confirmedLocalRenames.IsEmpty)
+                RenameQueue.Post(true);
 
-            foreach (var item in (from a in items where a.Value.NextTry <= DateTime.Now select a))
+            foreach (DeleteAction delete in confirmedLocalDeletes.Values)
+                DeleteQueue.Post(delete);
+
+            foreach (var item in FailedDataQueue.ToArray())
             {
-                if (await ProcessFileChanged(item.Key, SyncMode.Full))
+                if (token.IsCancellationRequested)
+                    break;
+                if (item.Value.NextTry > DateTime.Now)
+                    continue;
+
+                if (await ProcessFileChanged(item.Key, item.Value.SyncMode) &&
+                    ((ICollection<KeyValuePair<string, FailedData>>)FailedDataQueue).Remove(item))
                 {
-                    FailedDataQueue.TryRemove(item.Key, out _);
                     FailedDataQueueChanged?.Invoke(this, FailedDataQueue.Count());
                 }
             }
         }
         finally
         {
-            FailedQueueTimer.Change(FailedQueueTimerInterval, FailedQueueTimerInterval);
+            retryGate.Release();
         }
     }
     private async void LocalSyncTimerCallback(object state)
@@ -127,7 +126,8 @@ public partial class SyncProvider : IDisposable
         }
         finally
         {
-            LocalSyncTimer.Change(LocalSyncTimerInterval, LocalSyncTimerInterval);
+            if (!GlobalShutDownToken.IsCancellationRequested)
+                LocalSyncTimer.Change(LocalSyncTimerInterval, LocalSyncTimerInterval);
         }
     }
 
@@ -144,7 +144,9 @@ public partial class SyncProvider : IDisposable
     {
         return (Directory.Exists(name) || File.Exists(name));
     }
-    public async Task Register()
+    public Task Register() => RegisterAsync(StorageProviderHydrationPolicyModifier.AutoDehydrationAllowed);
+
+    private async Task RegisterAsync(StorageProviderHydrationPolicyModifier hydrationModifiers)
     {
         if (StorageProviderSyncRootManager.IsSupported() == false)
         {
@@ -162,8 +164,7 @@ public partial class SyncProvider : IDisposable
             HardlinkPolicy = StorageProviderHardlinkPolicy.None,
             HydrationPolicy = StorageProviderHydrationPolicy.Partial,
 
-            HydrationPolicyModifier = StorageProviderHydrationPolicyModifier.AutoDehydrationAllowed |
-            StorageProviderHydrationPolicyModifier.StreamingAllowed,
+            HydrationPolicyModifier = hydrationModifiers,
 
             InSyncPolicy = StorageProviderInSyncPolicy.FileLastWriteTime,
             Path = path,
@@ -275,35 +276,21 @@ public partial class SyncProvider : IDisposable
 
     public async Task Unregister()
     {
-        await Stop();
-
-        MaintenanceInProgress = true;
-        Styletronix.Debug.WriteLine("Unregister", System.Diagnostics.TraceLevel.Info);
-
+        await lifecycleGate.WaitAsync().ConfigureAwait(false);
         try
         {
+            await StopCoreAsync().ConfigureAwait(false);
+            MaintenanceInProgress = true;
             StorageProviderSyncRootManager.Unregister(GetSyncRootID());
             Styletronix.Debug.WriteLine("Unregister completed", System.Diagnostics.TraceLevel.Info);
         }
-        catch (Exception ex)
+        finally
         {
-            Styletronix.Debug.WriteLine(ex.Message, System.Diagnostics.TraceLevel.Error);
+            MaintenanceInProgress = false;
+            lifecycleGate.Release();
         }
-
-        // Old Implementation
-        //try
-        //{
-        //    Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Classes\CLSID", true).DeleteSubKeyTree(this.SyncContext.SyncProviderParameter.ProviderInfo.CLSID, false);
-        //    Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\Desktop\NameSpace", true).DeleteSubKeyTree(this.SyncContext.SyncProviderParameter.ProviderInfo.CLSID, false);
-        //    Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Explorer\HideDesktopIcons\NewStartPanel", true).DeleteSubKey(this.SyncContext.SyncProviderParameter.ProviderInfo.CLSID, false);
-        //}
-        //catch (Exception ex)
-        //{
-        //    Styletronix.Debug.WriteLine(ex.Message);
-        //}
     }
 
-    private bool SyncInProgress;
     public Task SyncDataAsync(SyncMode syncMode)
     {
         return SyncDataAsync(syncMode, "", GlobalShutDownToken);
@@ -345,69 +332,50 @@ public partial class SyncProvider : IDisposable
     //}
 
 
-    private Task SyncAction(SyncDataParam data)
-    {
-        return SyncDataAsyncRecursive(data.Folder, data.Ctx, data.SyncMode);
-    }
-
     public async Task SyncDataAsync(SyncMode syncMode, string relativePath, CancellationToken ctx)
     {
-        if(SyncInProgress) return;
-
-        if (MaintenanceInProgress) return;
-
-        Styletronix.Debug.WriteLine("SyncDataAsync SyncMode " + syncMode.ToString() + " : " + relativePath, System.Diagnostics.TraceLevel.Info);
-
-        switch (syncMode)
-        {
-            case SyncMode.Local:
-                CfUpdateSyncProviderStatus(SyncContext.ConnectionKey, CF_SYNC_PROVIDER_STATUS.CF_PROVIDER_STATUS_SYNC_INCREMENTAL);
-                break;
-
-            case SyncMode.Full:
-                //CfUpdateSyncProviderStatus(SyncContext.ConnectionKey, CF_SYNC_PROVIDER_STATUS.CF_PROVIDER_STATUS_SYNC_FULL);
-                CfUpdateSyncProviderStatus(SyncContext.ConnectionKey, CF_SYNC_PROVIDER_STATUS.CF_PROVIDER_STATUS_SYNC_INCREMENTAL);
-                break;
-        }
-
-        if (string.IsNullOrWhiteSpace(relativePath))
-        {
-            LocalChangedDataQueue.Reset();
-            if (syncMode == SyncMode.Full)
-                RemoteChangedDataQueue.Reset();
-        }
+        CancellationToken shutdownToken = GlobalShutDownToken;
+        if (MaintenanceInProgress || shutdownToken.IsCancellationRequested || !syncGate.Wait(0))
+            return;
 
         try
         {
-            SyncInProgress = true;
-            await Task.Factory.StartNew(async () =>
+            using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(ctx, shutdownToken);
+            CancellationToken token = cancellation.Token;
+            token.ThrowIfCancellationRequested();
+            string fullPath = GetLocalFullPath(relativePath);
+
+            CfUpdateSyncProviderStatus(SyncContext.ConnectionKey, CF_SYNC_PROVIDER_STATUS.CF_PROVIDER_STATUS_SYNC_INCREMENTAL);
+            if (string.IsNullOrWhiteSpace(relativePath))
             {
-                if (relativePath.Length > 0)
-                {
-                    relativePath = "\\" + relativePath;
-                }
-                try
-                {
-                    await SyncDataAsyncRecursive(SyncContext.LocalRootFolder + relativePath, ctx, syncMode).ConfigureAwait(false);
-                }
-                catch (Exception ex)
-                {
-                    Styletronix.Debug.LogException(ex);
-                }
+                LocalChangedDataQueue.Reset();
+                if (syncMode == SyncMode.Full)
+                    RemoteChangedDataQueue.Reset();
+            }
 
-
-            }, ctx, TaskCreationOptions.LongRunning | TaskCreationOptions.RunContinuationsAsynchronously, TaskScheduler.Default);
+            await Task.Run(() => SyncDataAsyncRecursive(fullPath, token, syncMode), token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (ctx.IsCancellationRequested || shutdownToken.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex)
+        {
+            Styletronix.Debug.LogException(ex);
         }
         finally
         {
-            SyncInProgress = false;
-            CfUpdateSyncProviderStatus(SyncContext.ConnectionKey, CF_SYNC_PROVIDER_STATUS.CF_PROVIDER_STATUS_IDLE);
+            if (!shutdownToken.IsCancellationRequested)
+                CfUpdateSyncProviderStatus(SyncContext.ConnectionKey, CF_SYNC_PROVIDER_STATUS.CF_PROVIDER_STATUS_IDLE);
+            syncGate.Release();
         }
     }
 
     internal async Task<GenericResult<List<Placeholder>>> GetServerFileListAsync(string relativePath, CancellationToken cancellationToken)
     {
         Styletronix.Debug.WriteLine("GetServerFileListAsync: " + relativePath, System.Diagnostics.TraceLevel.Verbose);
+
+        if (IsRenamePendingFor(relativePath))
+            return new GenericResult<List<Placeholder>> { Status = NtStatus.STATUS_CLOUD_FILE_IN_USE };
 
         GenericResult<List<Placeholder>> completionStatus = new();
         completionStatus.Data = new List<Placeholder>();
@@ -439,9 +407,19 @@ public partial class SyncProvider : IDisposable
         };
 
         GenericResult closeResult = await fileList.CloseAsync();
-        completionStatus.Status = closeResult.Status;
-
         cancellationToken.ThrowIfCancellationRequested();
+
+        GenericResult finalResult = getNextResult.Status == NtStatus.STATUS_NO_MORE_FILES
+            ? closeResult
+            : getNextResult;
+        if (!finalResult.Succeeded)
+        {
+            completionStatus.Status = finalResult.Status == NtStatus.STATUS_NOT_A_CLOUD_FILE
+                ? NtStatus.STATUS_CLOUD_FILE_UNSUCCESSFUL
+                : finalResult.Status;
+            completionStatus.Message = $"{finalResult.Status}: {finalResult.Message}";
+            completionStatus.Data.Clear();
+        }
 
         Styletronix.Debug.WriteLine("GetServerFileListAsync Completed: " + relativePath, System.Diagnostics.TraceLevel.Verbose);
         return completionStatus;
@@ -456,6 +434,9 @@ public partial class SyncProvider : IDisposable
         foreach (FileSystemInfo fileSystemInfo in directory.EnumerateFileSystemInfos())
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (string.Equals(fileSystemInfo.Name, SyncProviderUtils.RecycleDirectoryName, StringComparison.OrdinalIgnoreCase))
+                continue;
+
             localPlaceholders.Add(new Placeholder(fileSystemInfo));
         }
 
@@ -463,7 +444,6 @@ public partial class SyncProvider : IDisposable
         return localPlaceholders;
     }
 
-    private ActionBlock<SyncDataParam> SyncActionBlock;
     public class SyncDataParam
     {
         public string Folder;
@@ -515,10 +495,19 @@ public partial class SyncProvider : IDisposable
         // Check existing local placeholders
         while (fileFound)
         {
-            if (findData.cFileName != "." && findData.cFileName != "..")
+            ctx.ThrowIfCancellationRequested();
+            if (findData.cFileName != "." && findData.cFileName != ".." &&
+                !string.Equals(findData.cFileName, SyncProviderUtils.RecycleDirectoryName, StringComparison.OrdinalIgnoreCase))
             {
-                string fullFilePath = folder + "\\" + findData.cFileName;
+                string entryRelativePath = Path.Combine(relativeFolder, findData.cFileName);
+                if (IsRenamePendingFor(entryRelativePath))
+                {
+                    anyFileHydrated = true;
+                    fileFound = Kernel32.FindNextFile(findHandle, out findData);
+                    continue;
+                }
 
+                string fullFilePath = GetLocalFullPath(entryRelativePath);
                 ExtendedPlaceholderState localPlaceholder = new(findData, folder);
                 localPlaceholders.Add(localPlaceholder);
 
@@ -533,21 +522,8 @@ public partial class SyncProvider : IDisposable
                             isExcludedFile ||
                             localPlaceholder.PlaceholderInfoStandard.PinState == CF_PIN_STATE.CF_PIN_STATE_PINNED)
                         {
-                            if (syncMode == SyncMode.Full)
-                            {
-                                await SyncActionBlock.SendAsync(new SyncDataParam
-                                {
-                                    Ctx = ctx,
-                                    Folder = fullFilePath,
-                                    SyncMode = syncMode
-                                });
+                            if (await SyncDataAsyncRecursive(fullFilePath, ctx, syncMode))
                                 anyFileHydrated = true;
-                            }
-                            else
-                            {
-                                if (await SyncDataAsyncRecursive(fullFilePath, ctx, syncMode))
-                                    anyFileHydrated = true;
-                            }
                         }
                         else
                         {
@@ -557,37 +533,13 @@ public partial class SyncProvider : IDisposable
                     }
                     else
                     {
-                        try
-                        {
-                            if (syncMode == SyncMode.Full)
-                            {
-                                await ProcessChangedDataAsync(fullFilePath, localPlaceholder, (DynamicServerPlaceholder)remotePlaceholder, syncMode, ctx);
-                            }
-                            else
-                            {
-                                await ProcessChangedDataAsync(fullFilePath, localPlaceholder, new DynamicServerPlaceholder(GetRelativePath(fullFilePath), localPlaceholder.IsDirectory, this.SyncContext), syncMode, ctx);
-                            }
-                        }
-                        catch (Exception)
-                        {
-                            AddFileToLocalChangeQueue(fullFilePath, true);
-                        }
+                        DynamicServerPlaceholder serverDirectory = syncMode == SyncMode.Full
+                            ? (DynamicServerPlaceholder)remotePlaceholder
+                            : new DynamicServerPlaceholder(GetRelativePath(fullFilePath), true, SyncContext);
+                        await TryProcessScannedEntryAsync(fullFilePath, localPlaceholder, serverDirectory, syncMode, ctx);
 
-                        if (syncMode == SyncMode.Full)
-                        {
-                            await SyncActionBlock.SendAsync(new SyncDataParam
-                            {
-                                Ctx = ctx,
-                                Folder = fullFilePath,
-                                SyncMode = syncMode
-                            });
+                        if (await SyncDataAsyncRecursive(fullFilePath, ctx, syncMode))
                             anyFileHydrated = true;
-                        }
-                        else
-                        {
-                            if (await SyncDataAsyncRecursive(fullFilePath, ctx, syncMode))
-                                anyFileHydrated = true;
-                        }
                     }
                 }
                 else
@@ -601,7 +553,7 @@ public partial class SyncProvider : IDisposable
                     {
                         dynPlaceholder = new DynamicServerPlaceholder(GetRelativePath(fullFilePath), localPlaceholder.IsDirectory, this.SyncContext);
                     }
-                    await ProcessChangedDataAsync(fullFilePath, localPlaceholder, dynPlaceholder, syncMode, ctx);
+                    await TryProcessScannedEntryAsync(fullFilePath, localPlaceholder, dynPlaceholder, syncMode, ctx);
                 }
 
                 if (!localPlaceholder.PlaceholderState.HasFlag(CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_IN_SYNC) || !localPlaceholder.PlaceholderState.HasFlag(CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_PARTIAL) || localPlaceholder.PlaceholderInfoStandard.OnDiskDataSize > 0)
@@ -627,20 +579,34 @@ public partial class SyncProvider : IDisposable
         // Add missing local Placeholders
         foreach (Placeholder remotePlaceholder in remotePlaceholderes)
         {
-            string fullFilePath = folder + "\\" + remotePlaceholder.RelativeFileName;
+            ctx.ThrowIfCancellationRequested();
+            string entryRelativePath = Path.Combine(relativeFolder, remotePlaceholder.RelativeFileName);
+            if (confirmedLocalDeletes.ContainsKey(entryRelativePath) || IsRenamePendingFor(entryRelativePath))
+                continue;
 
+            string fullFilePath = GetLocalFullPath(entryRelativePath);
             if ((from a in localPlaceholders where string.Equals(a.FullPath, fullFilePath, StringComparison.CurrentCultureIgnoreCase) select a).Any() == false)
             {
-                CF_PLACEHOLDER_CREATE_INFO[] a = new CF_PLACEHOLDER_CREATE_INFO[1];
-                a[0] = CreatePlaceholderInfo(remotePlaceholder, Guid.NewGuid().ToString());
-                HRESULT ret = CfCreatePlaceholders(folder, a, 1, CF_CREATE_FLAGS.CF_CREATE_FLAG_NONE, out uint EntriesProcessed);
-                Styletronix.Debug.LogResponse(ret);
+                CF_PLACEHOLDER_CREATE_INFO[] placeholders = { CreatePlaceholderInfo(remotePlaceholder, Guid.NewGuid().ToString()) };
+                HRESULT result = CfCreatePlaceholders(folder, placeholders, 1, CF_CREATE_FLAGS.CF_CREATE_FLAG_NONE, out uint entriesProcessed);
+                if (!result.Succeeded || entriesProcessed != 1 || !placeholders[0].Result.Succeeded)
+                {
+                    if (localFolderPlaceholder.IsPlaceholder)
+                        localFolderPlaceholder.SetInSyncState(CF_IN_SYNC_STATE.CF_IN_SYNC_STATE_NOT_IN_SYNC).ThrowOnFailure();
+
+                    result.ThrowIfFailed();
+                    if (entriesProcessed != 1)
+                        throw new IOException("Windows did not process the placeholder: " + fullFilePath);
+
+                    placeholders[0].Result.ThrowIfFailed();
+                }
             }
         }
 
         if (syncMode == SyncMode.Full)
         {
-            localFolderPlaceholder.SetInSyncState(CF_IN_SYNC_STATE.CF_IN_SYNC_STATE_IN_SYNC);
+            if (localFolderPlaceholder.IsPlaceholder)
+                localFolderPlaceholder.SetInSyncState(CF_IN_SYNC_STATE.CF_IN_SYNC_STATE_IN_SYNC).ThrowOnFailure();
 
             if (!anyFileHydrated && !isExcludedFile && localFolderPlaceholder.PlaceholderInfoStandard.PinState != CF_PIN_STATE.CF_PIN_STATE_PINNED)
             {
@@ -662,6 +628,38 @@ public partial class SyncProvider : IDisposable
 
     public async Task Start()
     {
+        await lifecycleGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (_isConnected)
+                return;
+
+            if (GlobalShutDownToken.IsCancellationRequested)
+            {
+                GlobalShutDownTokenSource = new();
+                LocalChangedDataQueue = new();
+                RemoteChangedDataQueue = new();
+                InitializeSessionQueues();
+            }
+
+            try
+            {
+                await StartCoreAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+                await StopCoreAsync().ConfigureAwait(false);
+                throw;
+            }
+        }
+        finally
+        {
+            lifecycleGate.Release();
+        }
+    }
+
+    private async Task StartCoreAsync()
+    {
         if (Directory.Exists(SyncContext.LocalRootFolder) == false)
         {
             Directory.CreateDirectory(SyncContext.LocalRootFolder);
@@ -669,7 +667,15 @@ public partial class SyncProvider : IDisposable
 
         Styletronix.Debug.WriteLine("Register", System.Diagnostics.TraceLevel.Info);
 
-        await Register();
+        var registration = StorageProviderSyncRootManager.GetCurrentSyncRoots().FirstOrDefault(root => root.Id == GetSyncRootID());
+        if (registration == null)
+            await Register().ConfigureAwait(false);
+        else if (registration.HydrationPolicyModifier.HasFlag(StorageProviderHydrationPolicyModifier.StreamingAllowed))
+        {
+            registration.HydrationPolicyModifier &= ~StorageProviderHydrationPolicyModifier.StreamingAllowed;
+            StorageProviderSyncRootManager.Register(registration);
+            Styletronix.Debug.WriteLine("Updated the existing sync root to persist hydrated data.");
+        }
 
         Styletronix.Debug.WriteLine("Connect", System.Diagnostics.TraceLevel.Info);
 
@@ -741,7 +747,7 @@ public partial class SyncProvider : IDisposable
 
 
         Styletronix.Debug.WriteLine("Connect to Server...", System.Diagnostics.TraceLevel.Info);
-        GenericResult connectResult = await SyncContext.ServerProvider.Connect();
+        GenericResult connectResult = await SyncContext.ServerProvider.Connect().ConfigureAwait(false);
         Styletronix.Debug.WriteLine("Connect result: " + connectResult.Status.ToString(), System.Diagnostics.TraceLevel.Verbose);
 
         // FullSync should be initiated by ServerProvider after connection.
@@ -755,21 +761,55 @@ public partial class SyncProvider : IDisposable
     }
     public async Task Stop()
     {
-        GlobalShutDownTokenSource.Cancel();
-
-        Styletronix.Debug.WriteLine("Disconnecting....", System.Diagnostics.TraceLevel.Info);
-        _ = await SyncContext.ServerProvider.Disconnect();
-
-        if (_isConnected == false) { return; }
-
-        HRESULT ret = CfDisconnectSyncRoot(SyncContext.ConnectionKey);
-        if (ret.Succeeded)
+        await lifecycleGate.WaitAsync().ConfigureAwait(false);
+        try
         {
+            await StopCoreAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            lifecycleGate.Release();
+        }
+    }
+
+    private async Task StopCoreAsync()
+    {
+        GlobalShutDownTokenSource.Cancel();
+        StopWatcher();
+        fileRangeManager.Dispose();
+
+        await syncGate.WaitAsync().ConfigureAwait(false);
+        syncGate.Release();
+        await retryGate.WaitAsync().ConfigureAwait(false);
+        retryGate.Release();
+
+        try
+        {
+            await Task.WhenAll(FetchDataWorkerThread, DeleteQueue.Completion, RenameQueue.Completion, RemoteChangesQueue.Completion,
+                LocalChangedDataQueueTask ?? Task.CompletedTask, RemoteChangedDataQueueTask ?? Task.CompletedTask).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex)
+        {
+            Styletronix.Debug.LogException(ex);
+        }
+
+        LocalChangedDataQueue.Dispose();
+        RemoteChangedDataQueue.Dispose();
+
+        _ = await SyncContext.ServerProvider.Disconnect().ConfigureAwait(false);
+        if (_isConnected)
+        {
+            CfUpdateSyncProviderStatus(SyncContext.ConnectionKey, CF_SYNC_PROVIDER_STATUS.CF_PROVIDER_STATUS_TERMINATED);
+            HRESULT result = CfDisconnectSyncRoot(SyncContext.ConnectionKey);
+            result.ThrowIfFailed();
             _isConnected = false;
         }
-        Styletronix.Debug.WriteLine("DisconnectSyncRoot: " + ret.ToString(), System.Diagnostics.TraceLevel.Verbose);
 
-        CfUpdateSyncProviderStatus(SyncContext.ConnectionKey, CF_SYNC_PROVIDER_STATUS.CF_PROVIDER_STATUS_TERMINATED);
+        pendingLocalDeletes.Clear();
+        pendingLocalRenames.Clear();
     }
 
     public async Task DeleteLocalData()
@@ -842,8 +882,8 @@ public partial class SyncProvider : IDisposable
 
     // TODO: Restructure of Queues to have one queue containing path, sync mode and optional remote placeholder supplied from ServerProvider during change notification.
     // TODO: Add abiltity to reduce queue to folder path if many files inside folder changed.
-    private readonly MultiQueue<string> LocalChangedDataQueue = new();
-    private readonly MultiQueue<string> RemoteChangedDataQueue = new();
+    private MultiQueue<string> LocalChangedDataQueue = new();
+    private MultiQueue<string> RemoteChangedDataQueue = new();
 
     private Task LocalChangedDataQueueTask;
     private Task RemoteChangedDataQueueTask;
@@ -855,7 +895,6 @@ public partial class SyncProvider : IDisposable
         StopWatcher();
 
         ChangedDataCancellationTokenSource = new CancellationTokenSource();
-        GlobalShutDownToken.Register(() => ChangedDataCancellationTokenSource.Cancel());
         ChangedDataCancellationTokenSource.Token.Register(() => LocalChangedDataQueue.Complete());
         ChangedDataCancellationTokenSource.Token.Register(() => RemoteChangedDataQueue.Complete());
 
@@ -886,6 +925,7 @@ public partial class SyncProvider : IDisposable
             Styletronix.Debug.WriteLine("StopWatcher", System.Diagnostics.TraceLevel.Verbose);
             watcher.EnableRaisingEvents = false;
             watcher.Dispose();
+            watcher = null;
         }
     }
 
@@ -955,45 +995,76 @@ public partial class SyncProvider : IDisposable
 
     private async Task<bool> ProcessFileChanged(string path, SyncMode syncMode)
     {
+        CancellationToken token = ChangedDataCancellationTokenSource.Token;
         try
         {
             QueuedItemsCountChanged?.Invoke(this, LocalChangedDataQueue.Count() + RemoteChangedDataQueue.Count());
 
-            await ProcessChangedDataAsync(path, syncMode, ChangedDataCancellationTokenSource.Token).ConfigureAwait(false);
-
+            await ProcessChangedDataAsync(path, syncMode, token).ConfigureAwait(false);
             return true;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            return false;
         }
         catch (Exception ex)
         {
-            Styletronix.Debug.LogException(ex);
-
-            FailedData failedData = new()
-            {
-                LastException = ex,
-                LastTry = DateTime.Now,
-                NextTry = DateTime.Now.AddSeconds(20),
-                RetryCount = 0,
-                SyncMode = syncMode
-            };
-
-            FailedDataQueue.AddOrUpdate(path, failedData, (key, current) =>
-            {
-                current.LastTry = failedData.LastTry;
-                current.NextTry = failedData.NextTry;
-                current.RetryCount += 1;
-                current.SyncMode = current.SyncMode > failedData.SyncMode ? current.SyncMode : failedData.SyncMode;
-                return current;
-            });
-            FailedDataQueueChanged?.Invoke(this, FailedDataQueue.Count());
-
+            RecordFailedSync(path, syncMode, ex);
             return false;
+        }
+    }
+
+    private void RecordFailedSync(string path, SyncMode syncMode, Exception exception)
+    {
+        Styletronix.Debug.LogException(exception);
+        DateTime now = DateTime.Now;
+        FailedDataQueue.AddOrUpdate(path,
+            new FailedData
+            {
+                LastException = exception,
+                LastTry = now,
+                NextTry = now.AddSeconds(20),
+                SyncMode = syncMode
+            },
+            (_, current) => new FailedData
+            {
+                LastException = exception,
+                LastTry = now,
+                NextTry = now.AddSeconds(20),
+                RetryCount = current.RetryCount + 1,
+                SyncMode = current.SyncMode > syncMode ? current.SyncMode : syncMode
+            });
+        FailedDataQueueChanged?.Invoke(this, FailedDataQueue.Count());
+    }
+
+    private async Task TryProcessScannedEntryAsync(string path, ExtendedPlaceholderState localPlaceholder,
+        DynamicServerPlaceholder remotePlaceholder, SyncMode syncMode, CancellationToken token)
+    {
+        try
+        {
+            await ProcessChangedDataAsync(path, localPlaceholder, remotePlaceholder, syncMode, token).ConfigureAwait(false);
+        }
+        catch (Exception exception) when (!(exception is OperationCanceledException && token.IsCancellationRequested))
+        {
+            RecordFailedSync(path, syncMode, exception);
         }
     }
 
     private async Task ProcessChangedDataAsync(string fullPath, SyncMode syncMode, CancellationToken ctx)
     {
-        // Ignore deleted Files
-        if (!FileOrDirectoryExists(fullPath))
+        ctx.ThrowIfCancellationRequested();
+        if (IsRenamePendingFor(GetRelativePath(fullPath)))
+            throw new IOException("A server rename is still pending: " + fullPath);
+
+        try
+        {
+            File.GetAttributes(fullPath);
+        }
+        catch (FileNotFoundException)
+        {
+            return;
+        }
+        catch (DirectoryNotFoundException)
         {
             return;
         }
@@ -1007,7 +1078,6 @@ public partial class SyncProvider : IDisposable
     }
 
 
-    private ActionBlock<ProcessChangedDataArgs> ChangedDataQueue;
     public class ProcessChangedDataArgs
     {
         public string FullPath;
@@ -1016,197 +1086,168 @@ public partial class SyncProvider : IDisposable
         public SyncMode SyncMode;
     }
 
-    private Task<bool> AddChangedDataToQueueAsync(string fullPath, ExtendedPlaceholderState localPlaceHolder, DynamicServerPlaceholder remotePlaceholder, SyncMode syncMode)
+    private async Task ProcessChangedDataAsync(string fullPath, ExtendedPlaceholderState localPlaceHolder, DynamicServerPlaceholder remotePlaceholder, SyncMode syncMode, CancellationToken ctx)
     {
-        return ChangedDataQueue.SendAsync(new ProcessChangedDataArgs
+        ctx.ThrowIfCancellationRequested();
+        string relativePath = GetRelativePath(fullPath);
+        Styletronix.Debug.WriteLine("ProcessFileChanged: " + relativePath, System.Diagnostics.TraceLevel.Verbose);
+
+        // Convert to placeholder if required
+        if (!localPlaceHolder.ConvertToPlaceholder(false))
+            throw new Exception("Convert to Placeholder failed");
+
+
+        // Ignore special files.
+        if (IsExcludedFile(fullPath, localPlaceHolder.Attributes))
         {
-            SyncMode = syncMode,
-            FullPath = fullPath,
-            LocalPlaceHolder = localPlaceHolder,
-            RemotePlaceholder = remotePlaceholder
-        });
-    }
-
-    private  Task ProcessChangedDataAsync(string fullPath, ExtendedPlaceholderState localPlaceHolder, DynamicServerPlaceholder remotePlaceholder, SyncMode syncMode, CancellationToken ctx)
-    {
-        return ChangedDataQueue.SendAsync(new ProcessChangedDataArgs
+            Styletronix.Debug.WriteLine("File excluded: " + fullPath, System.Diagnostics.TraceLevel.Verbose);
+            localPlaceHolder.SetPinState(CF_PIN_STATE.CF_PIN_STATE_EXCLUDED);
+            localPlaceHolder.SetInSyncState(CF_IN_SYNC_STATE.CF_IN_SYNC_STATE_IN_SYNC);
+        }
+        else if (localPlaceHolder.PlaceholderInfoStandard.PinState == CF_PIN_STATE.CF_PIN_STATE_EXCLUDED)
         {
-            SyncMode = syncMode,
-            FullPath = fullPath,
-            LocalPlaceHolder = localPlaceHolder,
-            RemotePlaceholder = remotePlaceholder
-        });
-    }
-    private async Task ProcessChangedDataAsync2(string fullPath, ExtendedPlaceholderState localPlaceHolder, DynamicServerPlaceholder remotePlaceholder, SyncMode syncMode, CancellationToken ctx)
-    {
-        try
+            localPlaceHolder.SetPinState(CF_PIN_STATE.CF_PIN_STATE_INHERIT);
+        }
+
+
+        if (localPlaceHolder.PlaceholderInfoStandard.PinState == CF_PIN_STATE.CF_PIN_STATE_EXCLUDED)
         {
-            string relativePath = GetRelativePath(fullPath);
-            Styletronix.Debug.WriteLine("ProcessFileChanged: " + relativePath, System.Diagnostics.TraceLevel.Verbose);
+            Styletronix.Debug.WriteLine("Skip File excluded: " + fullPath, System.Diagnostics.TraceLevel.Verbose);
+            return;
+        }
 
-            // Convert to placeholder if required
-            if (!localPlaceHolder.ConvertToPlaceholder(false))
-                throw new Exception("Convert to Placeholder failed");
-
-
-            // Ignore special files.
-            if (IsExcludedFile(fullPath, localPlaceHolder.Attributes))
-            {
-                Styletronix.Debug.WriteLine("File excluded: " + fullPath, System.Diagnostics.TraceLevel.Verbose);
-                localPlaceHolder.SetPinState(CF_PIN_STATE.CF_PIN_STATE_EXCLUDED);
-                localPlaceHolder.SetInSyncState(CF_IN_SYNC_STATE.CF_IN_SYNC_STATE_IN_SYNC);
-            }
-            else if (localPlaceHolder.PlaceholderInfoStandard.PinState == CF_PIN_STATE.CF_PIN_STATE_EXCLUDED)
-            {
-                localPlaceHolder.SetPinState(CF_PIN_STATE.CF_PIN_STATE_INHERIT);
-            }
-
-
-            if (localPlaceHolder.PlaceholderInfoStandard.PinState == CF_PIN_STATE.CF_PIN_STATE_EXCLUDED)
-            {
-                Styletronix.Debug.WriteLine("Skip File excluded: " + fullPath, System.Diagnostics.TraceLevel.Verbose);
-                return;
-            }
-
-            if (localPlaceHolder.IsDirectory)
-            {
-                //if (syncMode == SyncMode.Full)
-                //{
-                    if ((await remotePlaceholder.GetPlaceholder()) == null)
-                    {
-                        // Directory does not exist on Server
-                        if (localPlaceHolder.PlaceholderState.HasFlag(CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_IN_SYNC))
-                        {
-                            // Directory remotely deleted if it was in sync.
-                            Styletronix.Debug.WriteLine("TODO: Remove local Directory if empty...", System.Diagnostics.TraceLevel.Warning);
-                            // TODO: Check if local files require sync
-                            // If upload is required, ignore delete request.
-                            // if all files in sync, delete Directory recursive.
-                            Directory.Delete(localPlaceHolder.FullPath, false);
-                            return;
-                        }
-                        else
-                        {
-                            // File locally created or modified while deleted on Server
-                            Styletronix.Debug.WriteLine("Create Directory on Server: " + relativePath, System.Diagnostics.TraceLevel.Info);
-
-                            CreateFileResult creatResult = await SyncContext.ServerProvider.CreateFileAsync(relativePath, true);
-                            creatResult.ThrowOnFailure();
-
-                            localPlaceHolder.UpdatePlaceholder(creatResult.Placeholder,
-                                   CF_UPDATE_FLAGS.CF_UPDATE_FLAG_MARK_IN_SYNC).ThrowOnFailure();
-
-                            return;
-                        }
-                    }
-                //}
-            }
-            else
-            {
-                // Compare with remote file if Full Sync
-                if (syncMode == SyncMode.Full)
+        if (localPlaceHolder.IsDirectory)
+        {
+            //if (syncMode == SyncMode.Full)
+            //{
+                if ((await remotePlaceholder.GetPlaceholder()) == null)
                 {
-                    if ((await remotePlaceholder.GetPlaceholder()) == null)
-                    // New local file or remote deleted File
+                    // Directory does not exist on Server
+                    if (localPlaceHolder.PlaceholderState.HasFlag(CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_IN_SYNC))
                     {
-                        // File does not exist on Server
-                        if (localPlaceHolder.PlaceholderState.HasFlag(CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_IN_SYNC))
-                        {
-                            // File remotely deleted if it was in sync.
-                            MoveToRecycleBin(localPlaceHolder);
-                            return;
-                        }
-                        else
-                        {
-                            // File locally created or modified while deleted on Server
-                            WriteFileCloseResult uploadFileToServerResult = await UploadFileToServer(fullPath, ctx);
-                            uploadFileToServerResult.ThrowOnFailure();
-                            return;
-                        }
-                    }
-
-                    // Validate ETag
-                    ValidateETag(localPlaceHolder, (await remotePlaceholder.GetPlaceholder()));
-                }
-
-
-                // local file full populated and out of sync
-                if (localPlaceHolder.PlaceholderInfoStandard.InSyncState == CF_IN_SYNC_STATE.CF_IN_SYNC_STATE_NOT_IN_SYNC &&
-                    !localPlaceHolder.PlaceholderState.HasFlag(CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_PARTIAL))
-                {
-                    // Local File changed: Upload to Server
-                    if (await remotePlaceholder.GetPlaceholder() == null || (localPlaceHolder.LastWriteTime > (await remotePlaceholder.GetPlaceholder()).LastWriteTime))
-                    {
-                        await UploadFileToServer(fullPath, ctx);
-                        localPlaceHolder.Reload();
+                        // Directory remotely deleted if it was in sync.
+                        Styletronix.Debug.WriteLine("TODO: Remove local Directory if empty...", System.Diagnostics.TraceLevel.Warning);
+                        // TODO: Check if local files require sync
+                        // If upload is required, ignore delete request.
+                        // if all files in sync, delete Directory recursive.
+                        Directory.Delete(localPlaceHolder.FullPath, false);
+                        return;
                     }
                     else
                     {
-                        // Local File requires update...
-                        if (localPlaceHolder.PlaceholderInfoStandard.PinState == CF_PIN_STATE.CF_PIN_STATE_PINNED)
-                        {
-                            HydratePlaceholder(localPlaceHolder, await remotePlaceholder.GetPlaceholder());
-                            return;
-                        }
-                        else
-                        {
-                            //Backup local file, Dehydrate and update placeholder
-                            if (!localPlaceHolder.PlaceholderState.HasFlag(CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_PARTIAL))
-                            {
-                                await CreatePreviousVersion(fullPath, ctx);
-                            }
+                        // File locally created or modified while deleted on Server
+                        Styletronix.Debug.WriteLine("Create Directory on Server: " + relativePath, System.Diagnostics.TraceLevel.Info);
 
-                            localPlaceHolder.UpdatePlaceholder(await remotePlaceholder.GetPlaceholder(),
-                                CF_UPDATE_FLAGS.CF_UPDATE_FLAG_MARK_IN_SYNC | CF_UPDATE_FLAGS.CF_UPDATE_FLAG_DEHYDRATE).ThrowOnFailure();
+                        CreateFileResult creatResult = await SyncContext.ServerProvider.CreateFileAsync(relativePath, true);
+                        creatResult.ThrowOnFailure();
 
-                            return;
-                        }
+                        localPlaceHolder.UpdatePlaceholder(creatResult.Placeholder,
+                               CF_UPDATE_FLAGS.CF_UPDATE_FLAG_MARK_IN_SYNC).ThrowOnFailure();
+
+                        return;
                     }
                 }
+            //}
+        }
+        else
+        {
+            if (localPlaceHolder.PlaceholderState.HasFlag(CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_PARTIAL) && localPlaceHolder.PlaceholderInfoStandard.ModifiedDataSize > 0)
+                throw new IOException("Cannot replace a partially hydrated file with local changes: " + fullPath);
 
-                // Dehydration requested
-                if (localPlaceHolder.PlaceholderInfoStandard.PinState == CF_PIN_STATE.CF_PIN_STATE_UNPINNED)
+            // Compare with remote file if Full Sync
+            if (syncMode == SyncMode.Full)
+            {
+                if ((await remotePlaceholder.GetPlaceholder()) == null)
+                // New local file or remote deleted File
                 {
-                    await DehydratePlaceholder(localPlaceHolder, await remotePlaceholder.GetPlaceholder(), ctx);
-                    return;
-                }
-
-                // Hydration requested
-                if (localPlaceHolder.PlaceholderInfoStandard.PinState == CF_PIN_STATE.CF_PIN_STATE_PINNED && localPlaceHolder.PlaceholderState.HasFlag(CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_PARTIAL))
-                {
-                    HydratePlaceholder(localPlaceHolder, await remotePlaceholder.GetPlaceholder());
-                    return;
-                }
-
-                // local file not fully populated and out of sync -> Update and Dehydrate
-                if (localPlaceHolder.PlaceholderInfoStandard.InSyncState == CF_IN_SYNC_STATE.CF_IN_SYNC_STATE_NOT_IN_SYNC &&
-                    localPlaceHolder.PlaceholderState.HasFlag(CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_PARTIAL))
-                {
-                    localPlaceHolder.UpdatePlaceholder(await remotePlaceholder.GetPlaceholder(),
-                        CF_UPDATE_FLAGS.CF_UPDATE_FLAG_DEHYDRATE | CF_UPDATE_FLAGS.CF_UPDATE_FLAG_MARK_IN_SYNC).ThrowOnFailure();
-
-                    return;
-                }
-
-                // Info if placeholder is still not in sync
-                // TODO: Retry at a later time.
-                if (localPlaceHolder.PlaceholderInfoStandard.InSyncState == CF_IN_SYNC_STATE.CF_IN_SYNC_STATE_NOT_IN_SYNC)
-                {
-                    Styletronix.Debug.WriteLine("Not in Sync after processing: " + fullPath, System.Diagnostics.TraceLevel.Warning);
-
-                    unchecked
+                    // File does not exist on Server
+                    if (localPlaceHolder.PlaceholderState.HasFlag(CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_IN_SYNC))
                     {
-                        throw new System.ComponentModel.Win32Exception((int)NtStatus.STATUS_CLOUD_FILE_NOT_IN_SYNC, "Not in Sync after processing: " + fullPath);
+                        // File remotely deleted if it was in sync.
+                        MoveToRecycleBin(localPlaceHolder);
+                        return;
                     }
+                    else
+                    {
+                        // File locally created or modified while deleted on Server
+                        WriteFileCloseResult uploadFileToServerResult = await UploadFileToServer(fullPath, ctx);
+                        uploadFileToServerResult.ThrowOnFailure();
+                        return;
+                    }
+                }
+
+                // Validate ETag
+                ValidateETag(localPlaceHolder, (await remotePlaceholder.GetPlaceholder()));
+            }
+
+
+            // local file full populated and out of sync
+            if (localPlaceHolder.PlaceholderInfoStandard.InSyncState == CF_IN_SYNC_STATE.CF_IN_SYNC_STATE_NOT_IN_SYNC &&
+                !localPlaceHolder.PlaceholderState.HasFlag(CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_PARTIAL))
+            {
+                // Local File changed: Upload to Server
+                if (await remotePlaceholder.GetPlaceholder() == null || (localPlaceHolder.LastWriteTime > (await remotePlaceholder.GetPlaceholder()).LastWriteTime))
+                {
+                    await UploadFileToServer(fullPath, ctx);
+                    localPlaceHolder.Reload();
+                }
+                else
+                {
+                    Placeholder serverVersion = await remotePlaceholder.GetPlaceholder();
+                    await CreatePreviousVersion(fullPath, ctx);
+                    ctx.ThrowIfCancellationRequested();
+                    if (localPlaceHolder.PlaceholderInfoStandard.PinState == CF_PIN_STATE.CF_PIN_STATE_PINNED)
+                    {
+                        HydratePlaceholder(localPlaceHolder, serverVersion);
+                    }
+                    else
+                    {
+                        localPlaceHolder.UpdatePlaceholder(serverVersion,
+                            CF_UPDATE_FLAGS.CF_UPDATE_FLAG_MARK_IN_SYNC | CF_UPDATE_FLAGS.CF_UPDATE_FLAG_DEHYDRATE).ThrowOnFailure();
+                    }
+
+                    return;
+                }
+            }
+
+            // Dehydration requested
+            if (localPlaceHolder.PlaceholderInfoStandard.PinState == CF_PIN_STATE.CF_PIN_STATE_UNPINNED)
+            {
+                await DehydratePlaceholder(localPlaceHolder, await remotePlaceholder.GetPlaceholder(), ctx);
+                return;
+            }
+
+            // Hydration requested
+            if (localPlaceHolder.PlaceholderInfoStandard.PinState == CF_PIN_STATE.CF_PIN_STATE_PINNED && localPlaceHolder.PlaceholderState.HasFlag(CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_PARTIAL))
+            {
+                HydratePlaceholder(localPlaceHolder, await remotePlaceholder.GetPlaceholder());
+                return;
+            }
+
+            // local file not fully populated and out of sync -> Update and Dehydrate
+            if (localPlaceHolder.PlaceholderInfoStandard.InSyncState == CF_IN_SYNC_STATE.CF_IN_SYNC_STATE_NOT_IN_SYNC &&
+                localPlaceHolder.PlaceholderState.HasFlag(CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_PARTIAL))
+            {
+                Placeholder serverVersion = await remotePlaceholder.GetPlaceholder()
+                    ?? throw new FileNotFoundException("The server file is missing.", fullPath);
+                localPlaceHolder.UpdatePlaceholder(serverVersion,
+                    CF_UPDATE_FLAGS.CF_UPDATE_FLAG_DEHYDRATE | CF_UPDATE_FLAGS.CF_UPDATE_FLAG_MARK_IN_SYNC).ThrowOnFailure();
+
+                return;
+            }
+
+            // Info if placeholder is still not in sync
+            // TODO: Retry at a later time.
+            if (localPlaceHolder.PlaceholderInfoStandard.InSyncState == CF_IN_SYNC_STATE.CF_IN_SYNC_STATE_NOT_IN_SYNC)
+            {
+                Styletronix.Debug.WriteLine("Not in Sync after processing: " + fullPath, System.Diagnostics.TraceLevel.Warning);
+
+                unchecked
+                {
+                    throw new System.ComponentModel.Win32Exception((int)NtStatus.STATUS_CLOUD_FILE_NOT_IN_SYNC, "Not in Sync after processing: " + fullPath);
                 }
             }
         }
-        catch (Exception ex)
-        {
-            Styletronix.Debug.WriteLine(ex.Message, System.Diagnostics.TraceLevel.Error);
-        }
-
-
     }
 
     private static void ValidateETag(ExtendedPlaceholderState localPlaceHolder, Placeholder remotePlaceholder)
@@ -1261,6 +1302,9 @@ public partial class SyncProvider : IDisposable
         }
         else
         {
+            if (remotePlaceholder == null)
+                throw new FileNotFoundException("The server file is missing.", localPlaceHolder.FullPath);
+
             bool pinned = (localPlaceHolder.PlaceholderInfoStandard.PinState == CF_PIN_STATE.CF_PIN_STATE_PINNED);
             if (pinned)
             {
@@ -1290,9 +1334,15 @@ public partial class SyncProvider : IDisposable
         }
         else
         {
+            if (remotePlaceholder == null)
+                throw new FileNotFoundException("The server file is missing.", localPlaceHolder.FullPath);
+
             if (localPlaceHolder.LastWriteTime <= remotePlaceholder.LastWriteTime)
             {
-                // Local file older: Dehydrate and update MetaData
+                // Preserve locally available content before replacing it with the server version.
+                if (!localPlaceHolder.PlaceholderState.HasFlag(CF_PLACEHOLDER_STATE.CF_PLACEHOLDER_STATE_PARTIAL))
+                    await CreatePreviousVersion(localPlaceHolder.FullPath, ctx);
+
                 localPlaceHolder.UpdatePlaceholder(remotePlaceholder,
                     CF_UPDATE_FLAGS.CF_UPDATE_FLAG_DEHYDRATE |
                     CF_UPDATE_FLAGS.CF_UPDATE_FLAG_MARK_IN_SYNC).ThrowOnFailure();
@@ -1318,13 +1368,32 @@ public partial class SyncProvider : IDisposable
         return;
     }
 
-    public Task CreatePreviousVersion(string fullPath, CancellationToken ctx)
+    public async Task CreatePreviousVersion(string fullPath, CancellationToken ctx)
     {
-        //TODO: Implement CreatePreviousVersion
-        Styletronix.Debug.WriteLine("TODO: Implement CreatePreviousVersion: " + fullPath, System.Diagnostics.TraceLevel.Info);
+        ctx.ThrowIfCancellationRequested();
+        string relativePath = GetRelativePath(fullPath);
+        using var source = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
+        string backupPath = SyncProviderUtils.CreateVersionedBackupPath(SyncContext.LocalRootFolder, relativePath);
+        string stagingPath = Path.Combine(Path.GetDirectoryName(backupPath), Guid.NewGuid().ToString("N"));
 
-        return Task.CompletedTask;
+        try
+        {
+            using (var backup = new FileStream(stagingPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 81920, useAsync: true))
+            {
+                await source.CopyToAsync(backup, 81920, ctx).ConfigureAwait(false);
+                await backup.FlushAsync(ctx).ConfigureAwait(false);
+            }
+
+            File.SetLastWriteTimeUtc(stagingPath, File.GetLastWriteTimeUtc(fullPath));
+            ctx.ThrowIfCancellationRequested();
+            File.Move(stagingPath, backupPath);
+        }
+        finally
+        {
+            File.Delete(stagingPath);
+        }
     }
+
     public bool IsExcludedFile(string relativeOrFullPath)
     {
         foreach (string match in fileExclusions)
@@ -1346,9 +1415,6 @@ public partial class SyncProvider : IDisposable
 
     private void MoveToRecycleBin(ExtendedPlaceholderState localPlaceHolder)
     {
-        string recyclePath = SyncContext.LocalRootFolder + @"\$Recycle.bin\" + GetRelativePath(localPlaceHolder.FullPath);
-        string recycleDirectory = Path.GetDirectoryName(recyclePath);
-
         if (localPlaceHolder.IsPlaceholder)
         {
             localPlaceHolder.SetPinState(CF_PIN_STATE.CF_PIN_STATE_EXCLUDED);
@@ -1367,13 +1433,9 @@ public partial class SyncProvider : IDisposable
                 }
                 else
                 {
+                    string recyclePath = SyncProviderUtils.CreateVersionedBackupPath(
+                        SyncContext.LocalRootFolder, GetRelativePath(localPlaceHolder.FullPath));
                     localPlaceHolder.RevertPlaceholder(false).ThrowOnFailure();
-
-                    if (!Directory.Exists(recycleDirectory))
-                    {
-                        Directory.CreateDirectory(recycleDirectory);
-                    }
-
                     File.Move(localPlaceHolder.FullPath, recyclePath);
                 }
             }
@@ -1389,7 +1451,18 @@ public partial class SyncProvider : IDisposable
         IWriteFileAsync writeFileAsync = SyncContext.ServerProvider.GetNewWriteFile();
         await using System.Runtime.CompilerServices.ConfiguredAsyncDisposable ignored1 = writeFileAsync.ConfigureAwait(false);
 
-        using FileStream fStream = new(fullPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        using var sourceHandle = Windows.Win32.PInvoke.CreateFileW(
+            fullPath,
+            (uint)(Kernel32.FileAccess.FILE_GENERIC_READ | Kernel32.FileAccess.FILE_WRITE_ATTRIBUTES),
+            Windows.Win32.Storage.FileSystem.FILE_SHARE_MODE.FILE_SHARE_READ,
+            null,
+            Windows.Win32.Storage.FileSystem.FILE_CREATION_DISPOSITION.OPEN_EXISTING,
+            Windows.Win32.Storage.FileSystem.FILE_FLAGS_AND_ATTRIBUTES.FILE_FLAG_OVERLAPPED,
+            null);
+        if (sourceHandle.IsInvalid)
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+
+        using FileStream fStream = new(sourceHandle, FileAccess.Read, currentChunkSize, isAsync: true);
 
         // Set to "NOT IN SYNC" to retry uploads if failed
         SetInSyncState(fStream.SafeFileHandle, CF_IN_SYNC_STATE.CF_IN_SYNC_STATE_NOT_IN_SYNC);
@@ -1411,7 +1484,7 @@ public partial class SyncProvider : IDisposable
         });
         openResult.ThrowOnFailure();
 
-        int readBytes = await fStream.ReadAsync(buffer, 0, currentChunkSize);
+        int readBytes = await fStream.ReadAsync(buffer, 0, currentChunkSize, ctx);
         while (readBytes > 0)
         {
             ctx.ThrowIfCancellationRequested();
@@ -1422,8 +1495,11 @@ public partial class SyncProvider : IDisposable
             writeResult.ThrowOnFailure();
 
             currentOffset += readBytes;
-            readBytes = await fStream.ReadAsync(buffer, 0, currentChunkSize);
+            readBytes = await fStream.ReadAsync(buffer, 0, currentChunkSize, ctx);
         };
+
+        if (currentOffset != localPlaceHolder.FileSize)
+            throw new IOException("The local file size changed during upload: " + fullPath);
 
         WriteFileCloseResult closeResult = await writeFileAsync.CloseAsync(ctx.IsCancellationRequested == false);
         closeResult.ThrowOnFailure();
@@ -1435,11 +1511,13 @@ public partial class SyncProvider : IDisposable
         {
             if (localPlaceHolder.LastWriteTime != closeResult.Placeholder.LastWriteTime)
             {
-                Windows.Win32.PInvoke.SetFileTime(fStream.SafeFileHandle, null, null, closeResult.Placeholder.LastWriteTime.ToFileTimeStruct());
+                if (!Windows.Win32.PInvoke.SetFileTime(sourceHandle, null, null, closeResult.Placeholder.LastWriteTime.ToFileTimeStruct()))
+                    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
             }
         }
 
-        SetInSyncState(fStream.SafeFileHandle, CF_IN_SYNC_STATE.CF_IN_SYNC_STATE_IN_SYNC);
+        CfSetInSyncState(fStream.SafeFileHandle, CF_IN_SYNC_STATE.CF_IN_SYNC_STATE_IN_SYNC,
+            CF_SET_IN_SYNC_FLAGS.CF_SET_IN_SYNC_FLAG_NONE).ThrowIfFailed();
         fStream.Close();
 
         Styletronix.Debug.WriteLine("Upload File Completed: " + fullPath, System.Diagnostics.TraceLevel.Verbose);
@@ -1517,46 +1595,27 @@ public partial class SyncProvider : IDisposable
 
     internal string GetRelativePath(string fullPath)
     {
-        if (fullPath.Equals(SyncContext.LocalRootFolder, StringComparison.CurrentCultureIgnoreCase)) { return ""; }
+        return SyncProviderUtils.GetRelativePathWithinRoot(
+            Path.GetFullPath(SyncContext.LocalRootFolder), Path.GetFullPath(fullPath));
+    }
 
-        if (fullPath.StartsWith(SyncContext.LocalRootFolder, StringComparison.CurrentCultureIgnoreCase))
-        {
-            return fullPath.Remove(0, SyncContext.LocalRootFolder.Length + 1);
-        }
-        else
-        {
-            return fullPath;
-            throw new NotSupportedException("Pad nicht unterstützt: " + fullPath);
-        }
-    }
-    internal string GetRelativePath(in CF_CALLBACK_INFO callbackInfo)
+    private string GetCallbackRelativePath(string normalizedPath)
     {
-        if (callbackInfo.NormalizedPath.StartsWith(SyncContext.LocalRootFolderNormalized, StringComparison.CurrentCultureIgnoreCase))
-        {
-            string relativePath = callbackInfo.NormalizedPath.Remove(0, SyncContext.LocalRootFolderNormalized.Length);
-            return relativePath.TrimStart(char.Parse("\\"));
-        }
-        return callbackInfo.NormalizedPath;
+        return SyncProviderUtils.GetRelativePathWithinRoot(SyncContext.LocalRootFolderNormalized, normalizedPath);
     }
-    internal string GetRelativePath(in CF_CALLBACK_PARAMETERS.RENAME callbackInfo)
-    {
-        if (callbackInfo.TargetPath.StartsWith(SyncContext.LocalRootFolderNormalized, StringComparison.CurrentCultureIgnoreCase))
-        {
-            string relativePath = callbackInfo.TargetPath.Remove(0, SyncContext.LocalRootFolderNormalized.Length);
-            return relativePath.TrimStart(char.Parse("\\"));
-        }
 
-        return callbackInfo.TargetPath;
-    }
-    internal string GetLocalFullPath(in CF_CALLBACK_INFO callbackInfo)
-    {
-        string relativePath = GetRelativePath(callbackInfo);
-        return Path.Combine(SyncContext.LocalRootFolder, relativePath);
-    }
-    internal string GetLocalFullPath(string relativePath)
-    {
-        return Path.Combine(SyncContext.LocalRootFolder, relativePath);
-    }
+    internal string GetRelativePath(in CF_CALLBACK_INFO callbackInfo) =>
+        GetCallbackRelativePath(callbackInfo.NormalizedPath);
+
+    internal string GetRelativePath(in CF_CALLBACK_PARAMETERS.RENAME callbackInfo) =>
+        GetCallbackRelativePath(callbackInfo.TargetPath);
+
+    internal string GetLocalFullPath(in CF_CALLBACK_INFO callbackInfo) =>
+        GetLocalFullPath(GetRelativePath(callbackInfo));
+
+    internal string GetLocalFullPath(string relativePath) =>
+        SyncProviderUtils.ResolveSyncPath(SyncContext.LocalRootFolder, relativePath, allowRoot: true);
+
     internal int GetChunkSize()
     {
         int currentChunkSize = Math.Min(chunkSize, SyncContext.ServerProvider.PreferredServerProviderSettings.MaxChunkSize);

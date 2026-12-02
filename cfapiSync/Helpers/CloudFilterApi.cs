@@ -190,7 +190,9 @@ namespace Styletronix
             {
                 public SafeCreateFileForCldApi(string fullPath, bool isDirectory)
                 {
-                    FILE_ACCESS_FLAGS accessFlag = isDirectory ? FILE_ACCESS_FLAGS.FILE_GENERIC_READ : FILE_ACCESS_FLAGS.FILE_READ_EA;
+                    uint accessFlag = (uint)(isDirectory
+                        ? Kernel32.FileAccess.FILE_GENERIC_READ
+                        : Kernel32.FileAccess.FILE_READ_EA);
                     FILE_FLAGS_AND_ATTRIBUTES attributsFlag = isDirectory ? FILE_FLAGS_AND_ATTRIBUTES.FILE_FLAG_BACKUP_SEMANTICS : FILE_FLAGS_AND_ATTRIBUTES.FILE_ATTRIBUTE_NORMAL | FILE_FLAGS_AND_ATTRIBUTES.FILE_FLAG_OVERLAPPED;
 
                     _handle = Windows.Win32.PInvoke.CreateFileW(@"\\?\" + fullPath,
