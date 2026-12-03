@@ -54,7 +54,7 @@ public partial class LocalNetworkServerProvider
                 return;
             }
 
-            if (Path.GetFileName(e.FullPath).StartsWith("$_"))
+            if (Path.GetFileName(e.FullPath).StartsWith(UploadTempPrefix, StringComparison.Ordinal))
             {
                 return;
             }
@@ -81,14 +81,15 @@ public partial class LocalNetworkServerProvider
                 return;
             }
 
-            if (e.Name.StartsWith("$_"))
+            if (Path.GetFileName(e.FullPath).StartsWith(UploadTempPrefix, StringComparison.Ordinal))
             {
                 return;
             }
 
-            if (e.OldName.StartsWith("$_"))
+            if (Path.GetFileName(e.OldFullPath).StartsWith(UploadTempPrefix, StringComparison.Ordinal))
             {
-                FileSystemWatcher_Changed(sender, new FileSystemEventArgs(WatcherChangeTypes.Changed, Path.GetDirectoryName(e.FullPath), e.Name));
+                FileSystemWatcher_Changed(sender, new FileSystemEventArgs(WatcherChangeTypes.Changed,
+                    Path.GetDirectoryName(e.FullPath), Path.GetFileName(e.FullPath)));
                 return;
             }
 
@@ -133,7 +134,7 @@ public partial class LocalNetworkServerProvider
                 return;
             }
 
-            if (Path.GetFileName(e.FullPath).StartsWith("$_"))
+            if (Path.GetFileName(e.FullPath).StartsWith(UploadTempPrefix, StringComparison.Ordinal))
             {
                 return;
             }
@@ -160,7 +161,7 @@ public partial class LocalNetworkServerProvider
                 return;
             }
 
-            if (Path.GetFileName(e.FullPath).StartsWith("$_"))
+            if (Path.GetFileName(e.FullPath).StartsWith(UploadTempPrefix, StringComparison.Ordinal))
             {
                 return;
             }

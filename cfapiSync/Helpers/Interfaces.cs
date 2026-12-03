@@ -193,6 +193,7 @@ namespace Styletronix.CloudSyncProvider
     {
         public Task<GenericResult> OpenAsync(string RelativeFileName, System.Threading.CancellationToken ctx);
 
+        // Return STATUS_NO_MORE_FILES only after the directory has been read completely.
         public Task<GetNextResult> GetNextAsync();
 
         public Task<GenericResult> CloseAsync();
@@ -644,12 +645,14 @@ namespace Styletronix.CloudSyncProvider
             RangeStart = data.FileOffset;
             RangeEnd = data.FileOffset + data.Length;
             TransferKey = data.TransferKey;
+            RequestKey = data.RequestKey;
         }
 
         public long RangeStart;
         public long RangeEnd;
         public string NormalizedPath;
         public CF_TRANSFER_KEY TransferKey;
+        public CF_REQUEST_KEY RequestKey;
         public byte PriorityHint;
     }
     public class DeleteAction

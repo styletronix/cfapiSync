@@ -8,40 +8,24 @@ namespace CfapiSync_GUI
     public partial class Form1 : Form
     {
         private SyncProvider SyncProvider;
-        private System.Threading.Timer refreshUITimer;
 
         public Form1()
         {
             InitializeComponent();
         }
 
-        private void RefreshUITimerCallback(object objectState)
+        private void RefreshUITimer_Tick(object sender, EventArgs e)
         {
-            refreshUITimer.Change(System.Threading.Timeout.Infinite, System.Threading.Timeout.Infinite);
-            try
+            label_QueueCount.Text = QueueStatus;
+            progressBar1.Value = Progress;
+            while (MessageQueue.TryDequeue(out string message))
             {
-                Invoke(() =>
-                          {
-                              label_QueueCount.Text = QueueStatus;
-                              progressBar1.Value = Progress;
-
-
-                              //textBox1.SuspendLayout();
-                              while (MessageQueue.TryDequeue(out string message))
-                              {
-                                  textBox1.AppendText(message + "\r\n");
-                              }
-                              //textBox1.ResumeLayout();
-                          });
-            }
-            finally
-            {
-                refreshUITimer.Change(200, System.Threading.Timeout.Infinite);
+                textBox1.AppendText(message + "\r\n");
             }
         }
 
 
-        private void Form1_Load(object sender, EventArgs e)
+        private async void Form1_Load(object sender, EventArgs e)
         {
             Styletronix.Debug.LogEvent += WriteEventToLog;
             Styletronix.Debug.generalSwitch.Level = System.Diagnostics.TraceLevel.Verbose;
@@ -79,7 +63,7 @@ namespace CfapiSync_GUI
                 i += 2;
             }
 
-            refreshUITimer = new(RefreshUITimerCallback, null, 1000, 500);
+            refreshUITimer.Start();
 
             if (!anyCMD)
             {
@@ -96,8 +80,7 @@ namespace CfapiSync_GUI
 
                 button1.Enabled = false;
 
-                InitProvider();
-                SyncProvider.Start();
+                await StartProviderAsync();
             }
         }
 
@@ -156,28 +139,61 @@ namespace CfapiSync_GUI
 
         private async void Button1_Click(object sender, EventArgs e)
         {
+            await StartProviderAsync();
+        }
+
+        private async System.Threading.Tasks.Task StartProviderAsync()
+        {
             button1.Enabled = false;
 
-            InitProvider();
-            await SyncProvider.Start();
+            try
+            {
+                InitProvider();
+                await SyncProvider.Start();
+                button5.Enabled = true;
+            }
+            catch (Exception ex)
+            {
+                button1.Enabled = true;
+                MessageBox.Show(this, ex.Message);
+            }
         }
         private async void Button5_Click(object sender, EventArgs e)
         {
             button5.Enabled = false;
 
-            InitProvider();
-            await SyncProvider.Stop();
-
-            //SyncProvider.Dispose();
-            //SyncProvider = null;
+            try
+            {
+                InitProvider();
+                await SyncProvider.Stop();
+                button1.Enabled = true;
+            }
+            catch (Exception ex)
+            {
+                button5.Enabled = true;
+                MessageBox.Show(this, ex.Message);
+            }
         }
 
         private async void Button3_Click(object sender, EventArgs e)
         {
             button3.Enabled = false;
 
-            InitProvider();
-            await SyncProvider.Unregister();
+            try
+            {
+                InitProvider();
+                await SyncProvider.Unregister();
+                button1.Enabled = true;
+                button5.Enabled = false;
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, ex.Message);
+            }
+            finally
+            {
+                button3.Enabled = true;
+            }
         }
 
         private async void Button4_Click(object sender, EventArgs e)
@@ -192,11 +208,6 @@ namespace CfapiSync_GUI
             await SyncProvider.SyncDataAsync(SyncMode.Full);
         }
 
-        private void Form1_FormClosing(object sender, FormClosingEventArgs e)
-        {
 
-            refreshUITimer?.Change(System.Threading.Timeout.Infinite, System.Threading.Timeout.Infinite);
-            refreshUITimer?.Dispose();
-        }
     }
 }

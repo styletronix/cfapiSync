@@ -7,13 +7,21 @@ using System.Threading.Tasks.Dataflow;
 
 public partial class SyncProvider : IDisposable
 {
-    private readonly ActionBlock<FileChangedEventArgs> RemoteChangesQueue;
+    private ActionBlock<FileChangedEventArgs> RemoteChangesQueue;
 
     private async void ServerProvider_FileChanged(object sender, FileChangedEventArgs e)
     {
         Styletronix.Debug.WriteLine("ServerProvider_FileChanged: (Delay 2000ms) " + e.Placeholder?.RelativeFileName, System.Diagnostics.TraceLevel.Verbose);
-        await Task.Delay(5000);
-        RemoteChangesQueue.Post(e);
+        CancellationToken token = GlobalShutDownToken;
+        var queue = RemoteChangesQueue;
+        try
+        {
+            await Task.Delay(5000, token).ConfigureAwait(false);
+            queue.Post(e);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
     }
 
     private async Task ProcessRemoteFileChanged(FileChangedEventArgs e)

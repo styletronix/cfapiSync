@@ -16,11 +16,24 @@ public partial class SyncProvider
 {
     private CF_CALLBACK_REGISTRATION[] _callbackMappings;
     private FileSystemWatcher watcher;
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, DataActions> FetchDataRunningQueue;
-    private readonly Task FetchDataWorkerThread;
+    private Task FetchDataWorkerThread;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, CancellationTokenSource> FetchPlaceholdersCancellationTokens = new();
-    private readonly ActionBlock<DeleteAction> DeleteQueue;
-    private readonly FileRangeManager fileRangeManager = new();
+    private ActionBlock<DeleteAction> DeleteQueue;
+    private ActionBlock<bool> RenameQueue;
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, PendingRename> pendingLocalRenames =
+        new(StringComparer.OrdinalIgnoreCase);
+    private readonly System.Collections.Concurrent.ConcurrentQueue<PendingRename> confirmedLocalRenames = new();
+
+    private sealed class PendingRename
+    {
+        public string Source;
+        public string Destination;
+        public bool IsDirectory;
+    }
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<long, DeleteAction> pendingLocalDeletes = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DeleteAction> confirmedLocalDeletes =
+        new(StringComparer.OrdinalIgnoreCase);
+    private FileRangeManager fileRangeManager;
     public event EventHandler<FileProgressEventArgs> FileProgressEvent;
 
     private readonly string[] ExcludedProcessesForFetchPlaceholders = new string[] {
@@ -34,14 +47,14 @@ public partial class SyncProvider
 
         bool cancelFetch = SyncContext.ServerProvider.Status != ServerProviderStatus.Connected;
 
-        if (!cancelFetch)
+        if (!cancelFetch && !CallbackInfo.ProcessInfo.IsNull)
         {
-            CF_PROCESS_INFO processInfo = Marshal.PtrToStructure<CF_PROCESS_INFO>(CallbackInfo.ProcessInfo);
+            string commandLine = CallbackInfo.ProcessInfo.Value?.CommandLine;
             foreach (string process in ExcludedProcessesForFetchPlaceholders)
             {
-                if (System.Text.RegularExpressions.Regex.IsMatch(processInfo.CommandLine, process))
+                if (!string.IsNullOrEmpty(commandLine) &&
+                    System.Text.RegularExpressions.Regex.IsMatch(commandLine, process))
                 {
-                    //Styletronix.Debug.WriteLine("FETCH_PLACEHOLDERS Triggered by excluded App: " + processInfo.ImagePath, System.Diagnostics.TraceLevel.Info);
                     cancelFetch = true;
                     break;
                 }
@@ -91,11 +104,15 @@ public partial class SyncProvider
     }
     public void FETCH_DATA(in CF_CALLBACK_INFO CallbackInfo, in CF_CALLBACK_PARAMETERS CallbackParameters)
     {
-        bool cancelFetch = SyncContext.ServerProvider.Status != ServerProviderStatus.Connected;
+        bool stopping = GlobalShutDownToken.IsCancellationRequested;
+        bool cancelFetch = stopping || SyncContext.ServerProvider.Status != ServerProviderStatus.Connected;
 
         if (cancelFetch)
         {
-            Styletronix.Debug.WriteLine(@"FETCH_DATA Cancelling due to disconnected Server Provider", System.Diagnostics.TraceLevel.Info);
+            NtStatus status = stopping
+                ? NtStatus.STATUS_CLOUD_FILE_REQUEST_ABORTED
+                : NtStatus.STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE;
+            Styletronix.Debug.WriteLine($"FETCH_DATA refused: {status}", System.Diagnostics.TraceLevel.Info);
 
             var opInfo = CreateOPERATION_INFO(CallbackInfo, CF_OPERATION_TYPE.CF_OPERATION_TYPE_TRANSFER_DATA);
             CF_OPERATION_PARAMETERS.TRANSFERDATA TpParam = new()
@@ -104,7 +121,7 @@ public partial class SyncProvider
                 Offset = CallbackParameters.FetchData.RequiredFileOffset,
                 Buffer = IntPtr.Zero,
                 Flags = CF_OPERATION_TRANSFER_DATA_FLAGS.CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
-                CompletionStatus = new NTStatus((uint)NtStatus.STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE)
+                CompletionStatus = new NTStatus((uint)status)
             };
             CF_OPERATION_PARAMETERS opParams = CF_OPERATION_PARAMETERS.Create(TpParam);
             Styletronix.Debug.LogResponse(CfExecute(opInfo, ref opParams));
@@ -137,6 +154,7 @@ public partial class SyncProvider
             NormalizedPath = CallbackInfo.NormalizedPath,
             PriorityHint = CallbackInfo.PriorityHint,
             TransferKey = CallbackInfo.TransferKey,
+            RequestKey = CallbackInfo.RequestKey,
             Id = CallbackInfo.NormalizedPath + "!" + CallbackParameters.FetchData.RequiredFileOffset + "!" + CallbackParameters.FetchData.RequiredLength
         };
 
@@ -148,12 +166,13 @@ public partial class SyncProvider
             @" / " + CallbackParameters.Cancel.FetchData.FileOffset + @" - " + CallbackParameters.Cancel.FetchData.Length +
             @" / " + CallbackInfo.NormalizedPath, System.Diagnostics.TraceLevel.Verbose);
 
-        fileRangeManager.Cancel(new DataActions
+        fileRangeManager.CancelFetch(new DataActions
         {
             FileOffset = CallbackParameters.Cancel.FetchData.FileOffset,
             Length = CallbackParameters.Cancel.FetchData.Length,
             NormalizedPath = CallbackInfo.NormalizedPath,
             TransferKey = CallbackInfo.TransferKey,
+            RequestKey = CallbackInfo.RequestKey,
             Id = CallbackInfo.NormalizedPath + "!" + CallbackParameters.Cancel.FetchData.FileOffset + "!" + CallbackParameters.Cancel.FetchData.Length
         });
     }
@@ -174,45 +193,123 @@ public partial class SyncProvider
     }
     public void NOTIFY_DELETE(in CF_CALLBACK_INFO CallbackInfo, in CF_CALLBACK_PARAMETERS CallbackParameters)
     {
-        if (MaintenanceInProgress)
-            return;
-
-        DeleteQueue.Post(new DeleteAction()
+        Styletronix.Debug.WriteLine("Delete requested: " + CallbackInfo.NormalizedPath);
+        CF_OPERATION_INFO operation = CreateOPERATION_INFO(CallbackInfo, CF_OPERATION_TYPE.CF_OPERATION_TYPE_ACK_DELETE);
+        NTStatus status = NTStatus.STATUS_SUCCESS;
+        DeleteAction delete = null;
+        long fileId = unchecked((long)CallbackInfo.FileId);
+        try
         {
-            OpInfo = CreateOPERATION_INFO(CallbackInfo, CF_OPERATION_TYPE.CF_OPERATION_TYPE_ACK_DELETE),
-            IsDirectory = CallbackParameters.Delete.Flags.HasFlag(CF_CALLBACK_DELETE_FLAGS.CF_CALLBACK_DELETE_FLAG_IS_DIRECTORY),
-            RelativePath = GetRelativePath(CallbackInfo)
+            if (MaintenanceInProgress || GlobalShutDownToken.IsCancellationRequested)
+            {
+                status = new NTStatus((uint)NtStatus.STATUS_CLOUD_FILE_UNSUCCESSFUL);
+            }
+            else
+            {
+                string relativePath = GetRelativePath(CallbackInfo);
+                if (!IsExcludedFile(relativePath))
+                {
+                    using var placeholder = new ExtendedPlaceholderState(GetLocalFullPath(relativePath));
+                    if (placeholder.PlaceholderInfoStandard.PinState != CF_PIN_STATE.CF_PIN_STATE_EXCLUDED)
+                    {
+                        if (SyncContext.ServerProvider.Status != ServerProviderStatus.Connected)
+                        {
+                            status = new NTStatus((uint)NtStatus.STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE);
+                        }
+                        else
+                        {
+                            delete = new DeleteAction
+                            {
+                                RelativePath = relativePath,
+                                IsDirectory = CallbackParameters.Delete.Flags.HasFlag(CF_CALLBACK_DELETE_FLAGS.CF_CALLBACK_DELETE_FLAG_IS_DIRECTORY)
+                            };
+                            pendingLocalDeletes[fileId] = delete;
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Styletronix.Debug.LogException(ex);
+            status = new NTStatus((uint)NtStatus.STATUS_CLOUD_FILE_UNSUCCESSFUL);
+        }
+
+        CF_OPERATION_PARAMETERS parameters = CF_OPERATION_PARAMETERS.Create(new CF_OPERATION_PARAMETERS.ACKDELETE
+        {
+            Flags = CF_OPERATION_ACK_DELETE_FLAGS.CF_OPERATION_ACK_DELETE_FLAG_NONE,
+            CompletionStatus = status
         });
+        HRESULT result = CfExecute(operation, ref parameters);
+        if (!result.Succeeded && delete != null)
+            ((ICollection<KeyValuePair<long, DeleteAction>>)pendingLocalDeletes).Remove(new(fileId, delete));
+
+        Styletronix.Debug.LogResponse(result);
     }
+
     public void NOTIFY_DELETE_COMPLETION(in CF_CALLBACK_INFO CallbackInfo, in CF_CALLBACK_PARAMETERS CallbackParameters)
     {
-        // Styletronix.Debug.WriteLine("NOTIFY_DELETE_COMPLETION: " + CallbackInfo.NormalizedPath);
-    }
-    public void NOTIFY_RENAME(in CF_CALLBACK_INFO CallbackInfo, in CF_CALLBACK_PARAMETERS CallbackParameters)
-    {
-        if (MaintenanceInProgress)
+        Styletronix.Debug.WriteLine("Delete completed: " + CallbackInfo.NormalizedPath);
+        if (!pendingLocalDeletes.TryRemove(unchecked((long)CallbackInfo.FileId), out DeleteAction delete))
             return;
 
-        Styletronix.Debug.WriteLine("NOTIFY_RENAME: " + CallbackInfo.NormalizedPath + " -> " + CallbackParameters.Rename.TargetPath, System.Diagnostics.TraceLevel.Info);
-
-        CF_OPERATION_INFO opInfo = CreateOPERATION_INFO(CallbackInfo, CF_OPERATION_TYPE.CF_OPERATION_TYPE_ACK_RENAME);
-
-        NOTIFY_RENAME_Internal(GetRelativePath(CallbackInfo), GetRelativePath(CallbackParameters.Rename),
-            CallbackParameters.Rename.Flags.HasFlag(CF_CALLBACK_RENAME_FLAGS.CF_CALLBACK_RENAME_FLAG_IS_DIRECTORY), opInfo);
-
+        confirmedLocalDeletes[delete.RelativePath] = delete;
+        DeleteQueue.Post(delete);
     }
+
+    public void NOTIFY_RENAME(in CF_CALLBACK_INFO CallbackInfo, in CF_CALLBACK_PARAMETERS CallbackParameters)
+    {
+        Styletronix.Debug.WriteLine("Rename requested: " + CallbackInfo.NormalizedPath + " -> " + CallbackParameters.Rename.TargetPath);
+        CF_OPERATION_INFO operation = CreateOPERATION_INFO(CallbackInfo, CF_OPERATION_TYPE.CF_OPERATION_TYPE_ACK_RENAME);
+        try
+        {
+            NOTIFY_RENAME_Internal(GetRelativePath(CallbackInfo), GetRelativePath(CallbackParameters.Rename),
+                CallbackParameters.Rename.Flags.HasFlag(CF_CALLBACK_RENAME_FLAGS.CF_CALLBACK_RENAME_FLAG_IS_DIRECTORY),
+                operation);
+        }
+        catch (Exception ex)
+        {
+            Styletronix.Debug.LogException(ex);
+            AcknowledgeRename(operation, NTStatus.STATUS_ACCESS_DENIED);
+        }
+    }
+
     public void NOTIFY_RENAME_COMPLETION(in CF_CALLBACK_INFO CallbackInfo, in CF_CALLBACK_PARAMETERS CallbackParameters)
     {
-        Styletronix.Debug.WriteLine("NOTIFY_RENAME_COMPLETION: " + CallbackParameters.RenameCompletion.SourcePath + " -> " + CallbackInfo.NormalizedPath, System.Diagnostics.TraceLevel.Verbose);
+        Styletronix.Debug.WriteLine("Rename completed: " + CallbackParameters.RenameCompletion.SourcePath + " -> " + CallbackInfo.NormalizedPath);
+        try
+        {
+            ConfirmRename(GetCallbackRelativePath(CallbackParameters.RenameCompletion.SourcePath),
+                GetRelativePath(CallbackInfo));
+        }
+        catch (Exception ex)
+        {
+            Styletronix.Debug.LogException(ex);
+        }
     }
 
+    private void ConfirmRename(string source, string destination)
+    {
+        if (pendingLocalRenames.TryRemove(GetRenameKey(source, destination), out PendingRename rename))
+        {
+            confirmedLocalRenames.Enqueue(rename);
+            RenameQueue.Post(true);
+        }
+    }
 
     private async void FileSystemWatcher_OnError(object sender, ErrorEventArgs e)
     {
         Styletronix.Debug.WriteLine("FileSystemWatcher Error: " + e.GetException().Message, System.Diagnostics.TraceLevel.Warning);
 
-        await Task.Delay(2000, GlobalShutDownToken).ConfigureAwait(false);
-        _ = SyncDataAsync(SyncMode.Local, GlobalShutDownToken).ConfigureAwait(false);
+        CancellationToken token = GlobalShutDownToken;
+        try
+        {
+            await Task.Delay(2000, token).ConfigureAwait(false);
+            await SyncDataAsync(SyncMode.Local, token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+        }
     }
     private void FileSystemWatcher_OnChanged(object sender, FileSystemEventArgs e)
     {
@@ -273,9 +370,11 @@ public partial class SyncProvider
             // Create CreatePlaceholderInfo for each Cloud File
             foreach (Placeholder placeholder in getServerFileListResult.Data)
             {
-                infos.Add(Styletronix.CloudFilterApi.CreatePlaceholderInfo(placeholder, Guid.NewGuid().ToString()));
                 if (cancellationToken.IsCancellationRequested)
                     return;
+
+                if (!confirmedLocalDeletes.ContainsKey(Path.Combine(relativePath, placeholder.RelativeFileName)))
+                    infos.Add(Styletronix.CloudFilterApi.CreatePlaceholderInfo(placeholder, Guid.NewGuid().ToString()));
             };
         }
 
@@ -313,7 +412,7 @@ public partial class SyncProvider
         // Validate local Placeholders. CfExecute only adds missing entries, but does not check existing data.
 
         // Get Local FileList
-        List<Placeholder> localPlaceholders = GetLocalFileList(SyncContext.LocalRootFolder + "\\" + relativePath, cancellationToken);
+        List<Placeholder> localPlaceholders = GetLocalFileList(fullPath, cancellationToken);
 
         foreach (Placeholder remotePlaceholder in getServerFileListResult.Data)
         {
@@ -321,7 +420,7 @@ public partial class SyncProvider
 
             if (remotePlaceholder.FileAttributes.HasFlag(FileAttributes.Directory) == false && remotePlaceholder.ETag != localPlaceholder?.ETag)
             {
-                AddFileToLocalChangeQueue(GetLocalFullPath(remotePlaceholder.RelativeFileName), true);
+                AddFileToLocalChangeQueue(GetLocalFullPath(Path.Combine(relativePath, remotePlaceholder.RelativeFileName)), true);
             }
         }
 
@@ -329,123 +428,155 @@ public partial class SyncProvider
         {
             if (!(from a in getServerFileListResult.Data where string.Equals(a.RelativeFileName, item.RelativeFileName, StringComparison.CurrentCultureIgnoreCase) select a).Any())
             {
-                AddFileToLocalChangeQueue(GetLocalFullPath(item.RelativeFileName), true);
+                AddFileToLocalChangeQueue(GetLocalFullPath(Path.Combine(relativePath, item.RelativeFileName)), true);
             }
         }
     }
-    public async void NOTIFY_RENAME_Internal(string RelativeFileName, string RelativeFileNameDestination, bool isDirectory, CF_OPERATION_INFO opInfo)
+    public void NOTIFY_RENAME_Internal(string RelativeFileName, string RelativeFileNameDestination, bool isDirectory, CF_OPERATION_INFO opInfo)
     {
-        if (MaintenanceInProgress)
-            return;
+        NTStatus status = PrepareRename(RelativeFileName, RelativeFileNameDestination, isDirectory, out PendingRename rename);
+        string key = GetRenameKey(RelativeFileName, RelativeFileNameDestination);
+        if (rename != null)
+            pendingLocalRenames[key] = rename;
 
-        using var lockItem = this.LocalChangedDataQueue.LockItemDisposable(GetLocalFullPath(RelativeFileName));
+        if (!AcknowledgeRename(opInfo, status) && rename != null)
+            ((ICollection<KeyValuePair<string, PendingRename>>)pendingLocalRenames).Remove(new(key, rename));
+    }
 
-        NTStatus status;
+    private static string GetRenameKey(string source, string destination) => source + '\0' + destination;
 
-        if (!IsExcludedFile(RelativeFileName) && IsExcludedFile(RelativeFileNameDestination))
-            AddFileToLocalChangeQueue(GetLocalFullPath(RelativeFileName), true);
+    private NTStatus PrepareRename(string source, string destination, bool isDirectory, out PendingRename rename)
+    {
+        rename = null;
+        if (MaintenanceInProgress || GlobalShutDownToken.IsCancellationRequested)
+            return new NTStatus((uint)NtStatus.STATUS_CLOUD_FILE_REQUEST_ABORTED);
 
-        if (IsExcludedFile(RelativeFileName) && !IsExcludedFile(RelativeFileNameDestination))
-            AddFileToLocalChangeQueue(GetLocalFullPath(RelativeFileNameDestination), true);
+        if (source.Length == 0 || destination.Length == 0)
+            return NTStatus.STATUS_ACCESS_DENIED;
 
+        GetLocalFullPath(source);
+        GetLocalFullPath(destination);
+        bool excludedSource = IsExcludedFile(source);
+        bool excludedDestination = IsExcludedFile(destination);
+        if (!excludedSource && !excludedDestination && SyncContext.ServerProvider.Status != ServerProviderStatus.Connected)
+            return new NTStatus((uint)NtStatus.STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE);
 
-        if (!IsExcludedFile(RelativeFileName) && !IsExcludedFile(RelativeFileNameDestination))
-        {
-            MoveFileResult result = await SyncContext.ServerProvider.MoveFileAsync(RelativeFileName, RelativeFileNameDestination, isDirectory);
-            if (result.Succeeded)
-            {
-                status = NTStatus.STATUS_SUCCESS;
-            }
-            else
-            {
-                status = NTStatus.STATUS_ACCESS_DENIED;
-            }
-        }
-        else
-        {
-            status = NTStatus.STATUS_SUCCESS;
-        }
+        if (!excludedDestination)
+            rename = new PendingRename { Source = source, Destination = destination, IsDirectory = isDirectory };
 
+        return NTStatus.STATUS_SUCCESS;
+    }
 
-        CF_OPERATION_PARAMETERS opParams = CF_OPERATION_PARAMETERS.Create(new CF_OPERATION_PARAMETERS.ACKRENAME
+    private static bool AcknowledgeRename(CF_OPERATION_INFO operation, NTStatus status)
+    {
+        CF_OPERATION_PARAMETERS parameters = CF_OPERATION_PARAMETERS.Create(new CF_OPERATION_PARAMETERS.ACKRENAME
         {
             Flags = CF_OPERATION_ACK_RENAME_FLAGS.CF_OPERATION_ACK_RENAME_FLAG_NONE,
             CompletionStatus = status
         });
-
-        Styletronix.Debug.LogResponse(CfExecute(opInfo, ref opParams));
+        HRESULT result = CfExecute(operation, ref parameters);
+        Styletronix.Debug.LogResponse(result);
+        return result.Succeeded;
     }
-    private async Task NOTIFY_DELETE_Action(DeleteAction dat)
+
+    private bool IsRenamePendingFor(string path)
     {
-        if (MaintenanceInProgress)
-            return;
-
-        NTStatus status;
-
-        if (SyncContext.ServerProvider.Status != ServerProviderStatus.Connected)
-        {
-            CF_OPERATION_PARAMETERS opParams1 = CF_OPERATION_PARAMETERS.Create(new CF_OPERATION_PARAMETERS.ACKDELETE
-            {
-                Flags = CF_OPERATION_ACK_DELETE_FLAGS.CF_OPERATION_ACK_DELETE_FLAG_NONE,
-                CompletionStatus = new NTStatus((uint)NtStatus.STATUS_CLOUD_FILE_NETWORK_UNAVAILABLE)
-            });
-            Styletronix.Debug.LogResponse(CfExecute(dat.OpInfo, ref opParams1));
-            return;
-        }
-
-        string fullPath = SyncContext.LocalRootFolder + "\\" + dat.RelativePath;
-        using var lockFile = this.LocalChangedDataQueue.LockItemDisposable(fullPath);
-
-        if (IsExcludedFile(dat.RelativePath))
-        {
-            status = NTStatus.STATUS_SUCCESS;
-            goto skip;
-        }
-
-        if (!(dat.IsDirectory ? Directory.Exists(fullPath) : File.Exists(fullPath)))
-        {
-            status = NTStatus.STATUS_SUCCESS;
-            goto skip;
-        }
-
-        ExtendedPlaceholderState pl = new(fullPath);
-        if (pl.PlaceholderInfoStandard.PinState == CF_PIN_STATE.CF_PIN_STATE_EXCLUDED)
-        {
-            status = NTStatus.STATUS_SUCCESS;
-            goto skip;
-        }
-
-        DeleteFileResult result = await SyncContext.ServerProvider.DeleteFileAsync(dat.RelativePath, dat.IsDirectory);
-        if (result.Succeeded)
-        {
-            Styletronix.Debug.WriteLine("Deleted on Server: " + dat.RelativePath, System.Diagnostics.TraceLevel.Verbose);
-        }
-        else
-        {
-            Styletronix.Debug.WriteLine("Delete on Server FAILED " + result.Status.ToString() + ": " + dat.RelativePath, System.Diagnostics.TraceLevel.Warning); ;
-        }
-        status = new NTStatus((uint)result.Status);
-
-
-    skip:
-        CF_OPERATION_PARAMETERS opParams = CF_OPERATION_PARAMETERS.Create(new CF_OPERATION_PARAMETERS.ACKDELETE
-        {
-            Flags = CF_OPERATION_ACK_DELETE_FLAGS.CF_OPERATION_ACK_DELETE_FLAG_NONE,
-            CompletionStatus = status
-        });
-
-        Styletronix.Debug.LogResponse(CfExecute(dat.OpInfo, ref opParams));
+        return confirmedLocalRenames.Any(rename =>
+            IsAtOrBelowPath(path, rename.Source) || IsAtOrBelowPath(path, rename.Destination));
     }
 
+    private static bool IsAtOrBelowPath(string path, string root)
+    {
+        return path.Equals(root, StringComparison.OrdinalIgnoreCase) ||
+            path.StartsWith(root + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private async Task ApplyConfirmedRenamesAsync()
+    {
+        while (!GlobalShutDownToken.IsCancellationRequested &&
+            SyncContext.ServerProvider.Status == ServerProviderStatus.Connected &&
+            confirmedLocalRenames.TryPeek(out PendingRename rename))
+        {
+            bool needsUpload = IsExcludedFile(rename.Source);
+            try
+            {
+                if (!needsUpload)
+                {
+                    MoveFileResult result = await SyncContext.ServerProvider.MoveFileAsync(rename.Source, rename.Destination,
+                        rename.IsDirectory).ConfigureAwait(false);
+                    if (result.Status == NtStatus.STATUS_NOT_A_CLOUD_FILE)
+                    {
+                        GetFileInfoResult destination = await SyncContext.ServerProvider.GetFileInfo(rename.Destination,
+                            rename.IsDirectory).ConfigureAwait(false);
+                        needsUpload = destination.Status == NtStatus.STATUS_NOT_A_CLOUD_FILE;
+                        if (!needsUpload)
+                            destination.ThrowOnFailure();
+                    }
+                    else
+                    {
+                        result.ThrowOnFailure();
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Styletronix.Debug.LogException(ex);
+                return;
+            }
+
+            confirmedLocalRenames.TryDequeue(out _);
+            if (needsUpload)
+                AddFileToLocalChangeQueue(GetLocalFullPath(rename.Destination), true);
+        }
+    }
+
+    private async Task DeleteConfirmedFileAsync(DeleteAction delete)
+    {
+        string relativePath = delete.RelativePath;
+        if (GlobalShutDownToken.IsCancellationRequested || IsRenamePendingFor(relativePath) ||
+            SyncContext.ServerProvider.Status != ServerProviderStatus.Connected ||
+            !confirmedLocalDeletes.TryGetValue(relativePath, out DeleteAction current) || current != delete)
+            return;
+
+        try
+        {
+            string fullPath = GetLocalFullPath(relativePath);
+            using var lockFile = LocalChangedDataQueue.LockItemDisposable(fullPath);
+            bool existsLocally;
+            try
+            {
+                File.GetAttributes(fullPath);
+                existsLocally = true;
+            }
+            catch (Exception ex) when (ex is FileNotFoundException || ex is DirectoryNotFoundException)
+            {
+                existsLocally = false;
+            }
+
+            // A new local entry at the same path supersedes the earlier deletion.
+            if (!existsLocally)
+            {
+                DeleteFileResult result = await SyncContext.ServerProvider.DeleteFileAsync(relativePath, delete.IsDirectory)
+                    .ConfigureAwait(false);
+                result.ThrowOnFailure();
+            }
+
+            ((ICollection<KeyValuePair<string, DeleteAction>>)confirmedLocalDeletes).Remove(new(relativePath, delete));
+        }
+        catch (Exception ex)
+        {
+            Styletronix.Debug.LogException(ex);
+        }
+    }
 
     private Task FetchDataWorker()
     {
         return Task.Factory.StartNew(async () =>
         {
-            while (!fileRangeManager.CancellationToken.IsCancellationRequested)
+            while (!fileRangeManager.CancellationToken.IsCancellationRequested && !GlobalShutDownToken.IsCancellationRequested)
             {
                 FetchRange item = await fileRangeManager.WaitTakeNextAsync().ConfigureAwait(false);
-                if (fileRangeManager.CancellationToken.IsCancellationRequested) { break; }
+                if (fileRangeManager.CancellationToken.IsCancellationRequested || GlobalShutDownToken.IsCancellationRequested) { break; }
                 if (item != null)
                 {
                     try
@@ -462,47 +593,58 @@ public partial class SyncProvider
         TaskCreationOptions.RunContinuationsAsynchronously, TaskScheduler.Default).Unwrap();
     }
 
+    private void FailDownloadRange(CF_OPERATION_INFO operation, FetchRange request, long offset, long end, NTStatus status)
+    {
+        CF_OPERATION_PARAMETERS parameters = CF_OPERATION_PARAMETERS.Create(new CF_OPERATION_PARAMETERS.TRANSFERDATA
+        {
+            Offset = offset,
+            Length = end - offset,
+            Buffer = IntPtr.Zero,
+            Flags = CF_OPERATION_TRANSFER_DATA_FLAGS.CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
+            CompletionStatus = status
+        });
+        Styletronix.Debug.LogResponse(CfExecute(operation, ref parameters));
+        fileRangeManager.RemoveRange(request, offset, end);
+    }
+
     private async Task FetchDataAsync(FetchRange data)
     {
-        string relativePath = data.NormalizedPath.Remove(0, SyncContext.LocalRootFolderNormalized.Length).TrimStart(char.Parse("\\"));
-        string targetFullPath = Path.Combine(SyncContext.LocalRootFolder, relativePath);
-        int currentChunkSize = GetChunkSize();
-        NTStatus CompletionStatus = NTStatus.STATUS_SUCCESS;
-
-        Styletronix.Debug.WriteLine("Fetch DataRange " + data.RangeStart + @" - " + data.RangeEnd + @" / " + relativePath, System.Diagnostics.TraceLevel.Info);
+        FetchRange request = data;
+        CF_OPERATION_INFO opInfo = new()
+        {
+            Type = CF_OPERATION_TYPE.CF_OPERATION_TYPE_TRANSFER_DATA,
+            ConnectionKey = SyncContext.ConnectionKey,
+            TransferKey = request.TransferKey,
+            RequestKey = request.RequestKey
+        };
+        opInfo.StructSize = (uint)Marshal.SizeOf(opInfo);
 
         try
         {
-            CancellationToken ctx = new CancellationTokenSource().Token; // data.CancellationTokenSource.Token;
-            if (ctx.IsCancellationRequested) { return; }
+            string relativePath = GetCallbackRelativePath(data.NormalizedPath);
+            string targetFullPath = GetLocalFullPath(relativePath);
+            int currentChunkSize = GetChunkSize();
+            NTStatus CompletionStatus = NTStatus.STATUS_SUCCESS;
 
-            CF_OPERATION_INFO opInfo = new()
-            {
-                Type = CF_OPERATION_TYPE.CF_OPERATION_TYPE_TRANSFER_DATA,
-                ConnectionKey = SyncContext.ConnectionKey,
-                TransferKey = data.TransferKey,
-                RequestKey = new CF_REQUEST_KEY()
-            };
-            opInfo.StructSize = (uint)Marshal.SizeOf(opInfo);
+            Styletronix.Debug.WriteLine("Fetch DataRange " + data.RangeStart + " - " + data.RangeEnd + " / " + relativePath, System.Diagnostics.TraceLevel.Info);
+            using var download = CancellationTokenSource.CreateLinkedTokenSource(GlobalShutDownToken);
+            CancellationToken ctx = download.Token;
+            ctx.ThrowIfCancellationRequested();
 
-            if (IsExcludedFile(targetFullPath))
+            if (IsRenamePendingFor(relativePath))
             {
-                CF_OPERATION_PARAMETERS.TRANSFERDATA TpParam = new()
-                {
-                    Length = 1, // Length has to be greater than 0 even if transfer failed or CfExecute fails....
-                    Offset = data.RangeStart,
-                    Buffer = IntPtr.Zero,
-                    Flags = CF_OPERATION_TRANSFER_DATA_FLAGS.CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
-                    CompletionStatus = new NTStatus((uint)NtStatus.STATUS_NOT_A_CLOUD_FILE)
-                };
-                CF_OPERATION_PARAMETERS opParams = CF_OPERATION_PARAMETERS.Create(TpParam);
-                Styletronix.Debug.LogResponse(CfExecute(opInfo, ref opParams));
-                fileRangeManager.Cancel(data.NormalizedPath);
+                FailDownloadRange(opInfo, request, data.RangeStart, data.RangeEnd,
+                    new NTStatus((uint)NtStatus.STATUS_CLOUD_FILE_IN_USE));
                 return;
             }
 
+            if (IsExcludedFile(targetFullPath))
+            {
+                FailDownloadRange(opInfo, request, data.RangeStart, data.RangeEnd,
+                    new NTStatus((uint)NtStatus.STATUS_CLOUD_FILE_UNSUCCESSFUL));
+                return;
+            }
 
-            //Placeholder localSimplePlaceholder = null;
             ExtendedPlaceholderState localPlaceholder = null;
             try
             {
@@ -516,6 +658,7 @@ public partial class SyncProvider
                     ETag = localPlaceholder?.ETag
                 });
 
+                ctx.ThrowIfCancellationRequested();
                 CompletionStatus = new NTStatus((uint)openAsyncResult.Status);
                 //using ExtendedPlaceholderState localPlaceholder = new(targetFullPath);
 
@@ -532,29 +675,12 @@ public partial class SyncProvider
 
                 if (CompletionStatus != NTStatus.STATUS_SUCCESS)
                 {
-                    Styletronix.Debug.WriteLine("Warning: " + openAsyncResult.Message, System.Diagnostics.TraceLevel.Info);
+                    Styletronix.Debug.WriteLine($"Open failed ({openAsyncResult.Status}): {relativePath}", System.Diagnostics.TraceLevel.Info);
 
-                    CF_OPERATION_PARAMETERS.TRANSFERDATA TpParam = new()
-                    {
-                        Length = 1, // Length has to be greater than 0 even if transfer failed....
-                        Offset = data.RangeStart,
-                        Buffer = IntPtr.Zero,
-                        Flags = CF_OPERATION_TRANSFER_DATA_FLAGS.CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
-                        CompletionStatus = CompletionStatus
-                    };
-                    CF_OPERATION_PARAMETERS opParams = CF_OPERATION_PARAMETERS.Create(TpParam);
-                    Styletronix.Debug.LogResponse(CfExecute(opInfo, ref opParams));
+                    FailDownloadRange(opInfo, request, data.RangeStart, data.RangeEnd, CompletionStatus);
 
-                    fileRangeManager.Cancel(data.NormalizedPath);
-
-                    if (openAsyncResult.Status == NtStatus.STATUS_NOT_A_CLOUD_FILE)
-                    {
-                        System.IO.File.Delete(localPlaceholder.FullPath);
-                    }
-                    else
-                    {
+                    if (openAsyncResult.Status != NtStatus.STATUS_NOT_A_CLOUD_FILE)
                         localPlaceholder.SetInSyncState(CF_IN_SYNC_STATE.CF_IN_SYNC_STATE_NOT_IN_SYNC);
-                    }
                     return;
                 }
 
@@ -564,48 +690,44 @@ public partial class SyncProvider
                 long minRangeStart = long.MaxValue;
                 long totalRead = 0;
 
-                while (data != null)
+                while (data != null && !ctx.IsCancellationRequested)
                 {
                     minRangeStart = Math.Min(minRangeStart, data.RangeStart);
                     long currentRangeStart = data.RangeStart;
                     long currentRangeEnd = data.RangeEnd;
 
                     long currentOffset = currentRangeStart;
-                    long totalLength = currentRangeEnd - currentRangeStart;
 
                     int readLength = (int)Math.Min(currentRangeEnd - currentOffset, currentChunkSize);
 
                     if (readLength > 0 && ctx.IsCancellationRequested == false)
                     {
-                        ReadFileReadResult readResult = await fetchFile.ReadAsync(buffer, 0, currentOffset, readLength);
-                        if (!readResult.Succeeded)
+                        ReadFileReadResult readResult = await fileRangeManager.ReadAsync(
+                            fetchFile, buffer, request, currentOffset, readLength, download).ConfigureAwait(false);
+                        if (readResult == null)
                         {
-                            Styletronix.Debug.WriteLine("Error: " + readResult.Message, System.Diagnostics.TraceLevel.Error);
-
-                            CF_OPERATION_PARAMETERS opParams = CF_OPERATION_PARAMETERS.Create(new CF_OPERATION_PARAMETERS.TRANSFERDATA
-                            {
-                                Length = 1, // Length has to be greater than 0 even if transfer failed....
-                                Offset = data.RangeStart,
-                                Buffer = IntPtr.Zero,
-                                Flags = CF_OPERATION_TRANSFER_DATA_FLAGS.CF_OPERATION_TRANSFER_DATA_FLAG_NONE,
-                                CompletionStatus = new NTStatus((uint)readResult.Status)
-                            });
-                            Styletronix.Debug.LogResponse(CfExecute(opInfo, ref opParams));
-
-                            fileRangeManager.Cancel(data.NormalizedPath);
-                            return;
+                            if (ctx.IsCancellationRequested)
+                                return;
+                            data = fileRangeManager.TakeNext(request);
+                            continue;
                         }
+                        if (data.RangeEnd <= currentOffset || data.RangeStart > currentOffset)
+                        {
+                            data = fileRangeManager.TakeNext(request);
+                            continue;
+                        }
+
+                        if (!readResult.Succeeded || readResult.BytesRead == 0)
+                        {
+                            NTStatus status = readResult.Succeeded
+                                ? new NTStatus((uint)NtStatus.STATUS_CLOUD_FILE_NOT_IN_SYNC)
+                                : new NTStatus((uint)readResult.Status);
+                            FailDownloadRange(opInfo, request, currentOffset, currentRangeEnd, status);
+                            data = fileRangeManager.TakeNext(request);
+                            continue;
+                        }
+
                         int dataRead = readResult.BytesRead;
-
-                        if (data.RangeEnd == 0 || data.RangeEnd < currentOffset || data.RangeStart > currentOffset) { continue; }
-
-                        totalRead += dataRead;
-                        ReportProviderProgress(data.TransferKey, currentRangeEnd - minRangeStart, totalRead, relativePath);
-
-                        if (dataRead < readLength && CompletionStatus == NTStatus.STATUS_SUCCESS)
-                        {
-                            CompletionStatus = NTStatus.STATUS_END_OF_FILE;
-                        }
 
                         unsafe
                         {
@@ -617,6 +739,9 @@ public partial class SyncProvider
                                     if (ctx.IsCancellationRequested) { return; }
 
                                     int realStackSize = Math.Min(stackSize, dataRead - stackTransfered);
+                                    long transferOffset = currentOffset + stackTransfered;
+                                    if (!fileRangeManager.ContainsRange(request, transferOffset, transferOffset + realStackSize))
+                                        break;
 
                                     Marshal.Copy(buffer, stackTransfered, (IntPtr)StackBuffer, realStackSize);
 
@@ -631,21 +756,25 @@ public partial class SyncProvider
                                     CF_OPERATION_PARAMETERS opParams = CF_OPERATION_PARAMETERS.Create(TpParam);
 
                                     HRESULT ret = CfExecute(opInfo, ref opParams);
-                                    if (ret.Succeeded == false)
+                                    if (!ret.Succeeded)
                                     {
-                                        Styletronix.Debug.WriteLine(ret.ToString(), System.Diagnostics.TraceLevel.Error);
+                                        Styletronix.Debug.LogResponse(ret);
+                                        FailDownloadRange(opInfo, request, transferOffset, currentRangeEnd,
+                                            new NTStatus((uint)NtStatus.STATUS_CLOUD_FILE_UNSUCCESSFUL));
+                                        break;
                                     }
-                                    //ret.ThrowIfFailed();
 
+                                    fileRangeManager.RemoveRange(request, transferOffset, transferOffset + realStackSize);
                                     stackTransfered += realStackSize;
+                                    totalRead += realStackSize;
                                 }
                             }
                         }
 
-                        fileRangeManager.RemoveRange(data.NormalizedPath, currentRangeStart, currentRangeStart + dataRead);
+                        ReportProviderProgress(data.TransferKey, currentRangeEnd - minRangeStart, totalRead, relativePath);
                     }
 
-                    data = fileRangeManager.TakeNext(data.NormalizedPath);
+                    data = fileRangeManager.TakeNext(request);
                 }
 
                 await fetchFile.CloseAsync();
@@ -665,10 +794,19 @@ public partial class SyncProvider
                 Styletronix.Debug.WriteLine("FETCH_DATA Completed", System.Diagnostics.TraceLevel.Verbose);
             }
         }
+        catch (OperationCanceledException) when (GlobalShutDownToken.IsCancellationRequested)
+        {
+        }
         catch (Exception ex)
         {
             Styletronix.Debug.WriteLine("FETCH_DATA FAILED " + ex.ToString(), System.Diagnostics.TraceLevel.Error);
-            fileRangeManager.Cancel(data.NormalizedPath);
+            FetchRange remaining = fileRangeManager.TakeNext(request);
+            while (remaining != null)
+            {
+                FailDownloadRange(opInfo, request, remaining.RangeStart, remaining.RangeEnd,
+                    new NTStatus((uint)NtStatus.STATUS_CLOUD_FILE_UNSUCCESSFUL));
+                remaining = fileRangeManager.TakeNext(request);
+            }
         }
     }
 
@@ -681,7 +819,65 @@ public partial class SyncProvider
         private readonly AutoResetEventAsync autoResetEventAsync = new();
         private readonly CancellationTokenSource cancellationToken = new();
 
+        private CancellationTokenSource activeRead;
+        private FetchRange activeRequest;
+        private long activeStart;
+        private long activeEnd;
+
         public CancellationToken CancellationToken => cancellationToken.Token;
+
+        private static bool SameRequest(FetchRange left, FetchRange right) =>
+            left.NormalizedPath == right.NormalizedPath && left.TransferKey.Equals(right.TransferKey) &&
+            left.RequestKey.Equals(right.RequestKey);
+
+        public bool ContainsRange(FetchRange request, long start, long end)
+        {
+            lock (lockObject)
+                return filesToProcess.Any(range => SameRequest(range, request) &&
+                    range.RangeStart <= start && range.RangeEnd >= end);
+        }
+
+        public async Task<ReadFileReadResult> ReadAsync(IReadFileAsync file, byte[] buffer,
+            FetchRange request, long offset, int count, CancellationTokenSource read)
+        {
+            lock (lockObject)
+            {
+                if (!ContainsRange(request, offset, offset + count))
+                    return null;
+
+                activeRead = read;
+                activeRequest = request;
+                activeStart = offset;
+                activeEnd = offset + count;
+            }
+
+            try
+            {
+                var result = await file.ReadAsync(buffer, 0, offset, count).ConfigureAwait(false);
+                return read.IsCancellationRequested ? null : result;
+            }
+            catch (OperationCanceledException) when (read.IsCancellationRequested)
+            {
+                return null;
+            }
+            finally
+            {
+                lock (lockObject)
+                    activeRead = null;
+            }
+        }
+
+        public void CancelFetch(DataActions data)
+        {
+            lock (lockObject)
+            {
+                var request = new FetchRange(data);
+                Cancel(request);
+                if (activeRead != null && SameRequest(activeRequest, request) &&
+                    activeStart < data.FileOffset + data.Length && activeEnd > data.FileOffset)
+                    activeRead.Cancel();
+            }
+        }
         public async Task<FetchRange> WaitTakeNextAsync()
         {
             FetchRange x = TakeNext();
@@ -713,13 +909,13 @@ public partial class SyncProvider
 
             return ret;
         }
-        public FetchRange TakeNext(string normalizedPath)
+        public FetchRange TakeNext(FetchRange request)
         {
             FetchRange ret = null;
 
             lock (lockObject)
             {
-                ret = filesToProcess.Where(a => a.NormalizedPath == normalizedPath)
+                ret = filesToProcess.Where(a => SameRequest(a, request))
                     .OrderBy(a => a.RangeStart).FirstOrDefault();
             }
 
@@ -730,26 +926,29 @@ public partial class SyncProvider
         {
             lock (lockObject)
             {
-                filesToProcess.Add(new FetchRange(data));
-                Combine(data.NormalizedPath);
+                var request = new FetchRange(data);
+                if (request.RangeEnd <= request.RangeStart)
+                    return;
+                filesToProcess.Add(request);
+                Combine(request);
             }
 
             autoResetEventAsync.Set();
         }
-        private void Combine(string normalizedPath)
+        private void Combine(FetchRange request)
         {
             bool exitLoop = false;
             while (!exitLoop)
             {
                 exitLoop = true;
 
-                foreach (FetchRange item2 in filesToProcess.Where(a => a.NormalizedPath == normalizedPath).OrderBy(a => a.RangeStart))
+                foreach (FetchRange item2 in filesToProcess.Where(a => SameRequest(a, request)).OrderBy(a => a.RangeStart))
                 {
-                    FetchRange item3 = filesToProcess.Where(a => a.NormalizedPath == normalizedPath && a.RangeStart <= item2.RangeEnd && a.RangeEnd >= item2.RangeStart && a != item2).OrderBy(a => a.RangeStart).FirstOrDefault();
+                    FetchRange item3 = filesToProcess.Where(a => SameRequest(a, request) && a.RangeStart <= item2.RangeEnd && a.RangeEnd >= item2.RangeStart && a != item2).OrderBy(a => a.RangeStart).FirstOrDefault();
                     if (item3 != null)
                     {
                         item2.RangeStart = Math.Min(item2.RangeStart, item3.RangeStart);
-                        item2.RangeEnd = Math.Min(item2.RangeEnd, item3.RangeEnd);
+                        item2.RangeEnd = Math.Max(item2.RangeEnd, item3.RangeEnd);
                         filesToProcess.Remove(item3);
 
                         exitLoop = false;
@@ -758,17 +957,20 @@ public partial class SyncProvider
                 }
             }
         }
-        public void Cancel(DataActions data)
+        private void Cancel(FetchRange request)
         {
             List<FetchRange> removeItems = new();
             List<FetchRange> addItems = new();
 
             lock (lockObject)
             {
-                long rangeStart = data.FileOffset;
-                long rangeEnd = data.FileOffset + data.Length;
+                long rangeStart = request.RangeStart;
+                long rangeEnd = request.RangeEnd;
 
-                foreach (FetchRange item in filesToProcess.Where(a => a.NormalizedPath == data.NormalizedPath && a.RangeStart <= rangeEnd && a.RangeEnd >= rangeStart).OrderBy(a => a.RangeStart))
+                if (rangeEnd <= rangeStart)
+                    return;
+
+                foreach (FetchRange item in filesToProcess.Where(a => SameRequest(a, request) && a.RangeStart < rangeEnd && a.RangeEnd > rangeStart).OrderBy(a => a.RangeStart))
                 {
                     if (item.RangeStart >= rangeStart && item.RangeEnd <= rangeEnd)
                     {
@@ -783,7 +985,7 @@ public partial class SyncProvider
                         item.RangeStart = rangeEnd;
                     }
 
-                    if (item.RangeEnd < rangeEnd && item.RangeEnd >= rangeStart)
+                    if (item.RangeEnd <= rangeEnd && item.RangeEnd > rangeStart)
                     {
                         item.RangeEnd = rangeStart;
                     }
@@ -795,7 +997,8 @@ public partial class SyncProvider
                             NormalizedPath = item.NormalizedPath,
                             PriorityHint = item.PriorityHint,
                             TransferKey = item.TransferKey,
-                            RangeStart = rangeEnd + 1,
+                            RequestKey = item.RequestKey,
+                            RangeStart = rangeEnd,
                             RangeEnd = item.RangeEnd
                         };
 
@@ -823,24 +1026,20 @@ public partial class SyncProvider
                     filesToProcess.Add(item);
                 }
 
-                Combine(data.NormalizedPath);
+                Combine(request);
             }
         }
-        public void RemoveRange(string normalizedPath, long rangeStart, long rangeEnd)
+        public void RemoveRange(FetchRange request, long rangeStart, long rangeEnd)
         {
-            Cancel(new DataActions()
+            Cancel(new FetchRange
             {
-                NormalizedPath = normalizedPath,
-                FileOffset = rangeStart,
-                Length = rangeEnd - rangeStart
+                NormalizedPath = request.NormalizedPath,
+                TransferKey = request.TransferKey,
+                RequestKey = request.RequestKey,
+                RangeStart = rangeStart,
+                RangeEnd = rangeEnd
             });
         }
-        public void Cancel(string normalizedPath)
-        {
-            RemoveRange(normalizedPath, 0, long.MaxValue);
-        }
-
-
 
         private bool disposedValue;
         protected virtual void Dispose(bool disposing)
@@ -898,7 +1097,7 @@ public partial class SyncProvider
                    {
                        await autoResetEventAsync.WaitAsync(CancellationToken).ConfigureAwait(false);
                        if (RestartDelay > 0)
-                           await Task.Delay(RestartDelay);
+                           await Task.Delay(RestartDelay, CancellationToken);
 
                        return await WaitTakeNextAsync();
                    }, CancellationToken);
@@ -937,12 +1136,7 @@ public partial class SyncProvider
         {
             LockTable.AddOrUpdate(item, 1, (k, v) => v + 1);
 
-            return new DisposableObject<t>(data =>
-            {
-                if (LockTable.AddOrUpdate(item, 0, (k, v) => v - 1) <= 0)
-                    AddTimer.Change(WaitForAddingCompleted, Timeout.Infinite);
-
-            }, item);
+            return new DisposableObject<t>(UnlockItem, item);
         }
         public void LockItem(t item)
         {
@@ -950,8 +1144,12 @@ public partial class SyncProvider
         }
         public void UnlockItem(t item)
         {
-            if (LockTable.AddOrUpdate(item, 0, (k, v) => v - 1) <= 0)
-                AddTimer.Change(WaitForAddingCompleted, Timeout.Infinite);
+            lock (lockObject)
+            {
+                if (LockTable.AddOrUpdate(item, 0, (k, v) => v - 1) <= 0 &&
+                    !CancellationToken.IsCancellationRequested)
+                    AddTimer.Change(WaitForAddingCompleted, Timeout.Infinite);
+            }
         }
         public bool IsItemLocked(t item)
         {
@@ -961,8 +1159,8 @@ public partial class SyncProvider
         }
         public void Reset()
         {
-            itemsToProcess.Clear();
-            LockTable.Clear();
+            lock (lockObject)
+                itemsToProcess.Clear();
         }
         public void Add(t data, bool ignoreLock)
         {
@@ -972,7 +1170,7 @@ public partial class SyncProvider
         {
             lock (lockObject)
             {
-                if (!itemsToProcess.Contains(data))
+                if (!CancellationToken.IsCancellationRequested && !itemsToProcess.Contains(data))
                 {
                     if (!ignoreLock && IsItemLocked(data))
                         return false;
@@ -1018,7 +1216,11 @@ public partial class SyncProvider
             {
                 if (disposing)
                 {
-                    CancellationTokenSource.Cancel();
+                    lock (lockObject)
+                    {
+                        CancellationTokenSource.Cancel();
+                        AddTimer.Dispose();
+                    }
                 }
 
                 disposedValue = true;
